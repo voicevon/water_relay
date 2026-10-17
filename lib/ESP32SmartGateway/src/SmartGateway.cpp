@@ -89,6 +89,19 @@ void smartGatewayMqttTask(void* pvParameters) {
                 gw->_mqttClient.subscribe(pumpTimeSub.c_str());
                 Serial.printf("[Gateway MQTT Task] Subscribed to %s and %s\n", durationSub.c_str(), pumpTimeSub.c_str());
 
+                // 统一控制平面主题订阅：water/{station}/control
+                String ctrlSub = "water/" + gw->_stationName + "/control";
+                gw->_mqttClient.subscribe(ctrlSub.c_str());
+                Serial.printf("[Gateway MQTT Task] Subscribed to %s\n", ctrlSub.c_str());
+
+                // 发布上线就绪通知到控制响应主题
+                String respTopic = "water/" + gw->_stationName + "/control/response";
+                char bootMsg[128];
+                snprintf(bootMsg, sizeof(bootMsg),
+                         "{\"from\":\"relay\",\"event\":\"online\",\"status\":\"ready\",\"name\":\"%s\"}",
+                         gw->_stationName.c_str());
+                gw->_mqttClient.publish(respTopic.c_str(), bootMsg);
+
                 if (gw->_sensorSource == SensorSource::MQTT) {
                     gw->_mqttClient.subscribe(gw->_mqttSensorDataSub.c_str());
                     Serial.printf("[Gateway MQTT Task] Subscribed to %s\n", gw->_mqttSensorDataSub.c_str());
@@ -353,6 +366,47 @@ void SmartGateway::mqttCallback(char* topic, byte* payload, unsigned int length)
 void SmartGateway::handleMqttMessage(char* topic, byte* payload, unsigned int length) {
     String topicStr(topic);
     String stationName = _stationName;
+
+    // 匹配统一控制主题：water/{station}/control
+    String ctrlTopic = "water/" + stationName + "/control";
+    if (topicStr == ctrlTopic) {
+        StaticJsonDocument<256> doc;
+        DeserializationError error = deserializeJson(doc, payload, length);
+        if (!error) {
+            const char* target = doc["target"];
+            if (target && (strcmp(target, "relay") == 0 || strcmp(target, "all") == 0)) {
+                const char* action = doc["action"];
+                if (action && strcmp(action, "restart") == 0) {
+                    if (millis() < 15000UL) {
+                        Serial.println("[SmartGateway MQTT] WARN: Ignoring restart within 15s boot cooldown!");
+                        return;
+                    }
+                    const char* cmd_id = doc["cmd_id"] | "";
+                    Serial.printf("[SmartGateway MQTT] RESTART accepted (cmd_id: %s)! Sending ACK...\n", cmd_id);
+
+                    String respTopic = "water/" + stationName + "/control/response";
+                    char ackBuf[256];
+                    snprintf(ackBuf, sizeof(ackBuf),
+                             "{\"cmd_id\":\"%s\",\"from\":\"relay\",\"action\":\"restart\",\"status\":\"accept\",\"event\":\"restarting\",\"name\":\"%s\"}",
+                             cmd_id, stationName.c_str());
+                    {
+                        MqttLock lock(_mqttMutex);
+                        if (lock.locked() && _mqttClient.connected()) {
+                            _mqttClient.publish(respTopic.c_str(), ackBuf);
+                        }
+                    }
+                    delay(300);
+                    Serial.println("[SmartGateway MQTT] Rebooting Gateway ESP32 NOW...");
+                    ESP.restart();
+                    return;
+                }
+            }
+        } else {
+            Serial.print(F("[SmartGateway MQTT] Failed to parse control JSON: "));
+            Serial.println(error.f_str());
+        }
+        return;
+    }
 
     if (_sensorSource == SensorSource::MQTT && topicStr == _mqttSensorDataSub) {
         Serial.print("MQTT RX ");
