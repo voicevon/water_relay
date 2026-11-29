@@ -51,13 +51,19 @@ static void handle_get_data() {
     json += "\"mqtt_connected\":" + String((gateway.getNetworkState() == STATE_MQTT_CONNECTED) ? "true" : "false") + ",";
 
 
-    // 3路传感器输入状态
+    // 3路热脉冲传感器输入状态
+    json += "\"bus_v5\":"    + String(data_cache_get_bus_v5(), 2) + ",";
+    json += "\"bus_v5_ok\":" + String(data_cache_get_bus_v5_ok() ? "true" : "false") + ",";
     json += "\"sensors\":[";
     for (int i = 0; i < 3; i++) {
         const SensorCache& s = data_cache_get_sensor(i);
         json += "{";
-        json += "\"raw\":"      + String(s.raw_val) + ",";
-        json += "\"detected\":" + String(s.detected ? "true" : "false");
+        json += "\"temp_c\":"     + ((isnan(s.temp_c) || isinf(s.temp_c)) ? String("null") : String(s.temp_c, 2)) + ",";
+        json += "\"cool_ratio\":" + ((isnan(s.cool_ratio) || isinf(s.cool_ratio)) ? String("null") : String(s.cool_ratio, 3)) + ",";
+        json += "\"state\":"      + String(s.state) + ",";
+        json += "\"heating\":"    + String(s.heating ? "true" : "false") + ",";
+        json += "\"probe_type\":" + String(s.probe_type) + ",";
+        json += "\"detected\":"   + String(s.detected ? "true" : "false");
         json += "}";
         if (i < 2) json += ",";
     }
@@ -232,9 +238,13 @@ void web_config_loop() {
 // ============================================================
 //  web_config.h 中声明的缓存更新接口（转发至 data_cache）
 // ============================================================
-void web_config_update_sensor(int idx, int32_t raw_val, int32_t filtered,
-                               int32_t baseline, int32_t threshold, bool detected) {
-    data_cache_update_sensor(idx, raw_val, filtered, baseline, threshold, detected);
+void web_config_update_sensor(int idx, float temp_c, float cool_ratio,
+                              uint8_t state, bool heating, uint8_t probe_type, bool detected) {
+    data_cache_update_sensor(idx, temp_c, cool_ratio, state, heating, probe_type, detected);
+}
+
+void web_config_update_bus_v5(float bus_v5, bool bus_v5_ok) {
+    data_cache_update_bus_v5(bus_v5, bus_v5_ok);
 }
 
 void web_config_update_relay(int idx, bool active, int stage,

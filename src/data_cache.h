@@ -3,14 +3,15 @@
 #include <Arduino.h>
 
 // ============================================================
-//  3路传感器输入数据缓存结构
+//  3路热脉冲传感器输入数据缓存结构 (Thermal Pulse v2)
 // ============================================================
 struct SensorCache {
-    int32_t raw_val;    // 原始值 (支持 24位有符号数)
-    int32_t filtered;   // 滤波后值
-    int32_t baseline;   // 基准值
-    int32_t threshold;  // 触发阈值
-    bool    detected;   // 是否有水
+    float   temp_c;     // 实时温度 (℃, NAN = 离线)
+    float   cool_ratio; // 冷却衰减比 (0.0~1.0, NAN = 未出结果)
+    uint8_t state;      // 0=EMPTY, 1=LIQUID, 2=WAIT, 3=FAULT
+    bool    heating;    // 是否正在加热
+    uint8_t probe_type; // 0=STEEL, 1=CERAMIC
+    bool    detected;   // 是否有水 (仅 state == 1 时为 true)
 };
 
 // ============================================================
@@ -18,30 +19,19 @@ struct SensorCache {
 // ============================================================
 struct RelayCache {
     bool active;    // 采样是否运行
-    int  stage;     // 状态机当前阶段 (0-9)
+    int  stage;     // 状态机当前阶段 (1-10)
     bool pump_on;   // 水泵是否开启
     int  on_count;  // 本周期累计开启次数
     bool detected;  // 对应传感器是否有水
 };
 
-/**
- * @brief 更新传感器数据缓存（供 web_config.cpp 中 /api/data handler 使用）
- */
-void data_cache_update_sensor(int idx, int32_t raw_val, int32_t filtered,
-                               int32_t baseline, int32_t threshold, bool detected);
-
-/**
- * @brief 更新继电器/水泵状态缓存
- */
+void data_cache_update_sensor(int idx, float temp_c, float cool_ratio,
+                              uint8_t state, bool heating, uint8_t probe_type, bool detected);
+void data_cache_update_bus_v5(float bus_v5, bool bus_v5_ok);
 void data_cache_update_relay(int idx, bool active, int stage,
-                              bool pump_on, int on_count, bool detected);
+                             bool pump_on, int on_count, bool detected);
 
-/**
- * @brief 获取传感器数据缓存引用（供 REST handler 读取）
- */
 const SensorCache& data_cache_get_sensor(int idx);
-
-/**
- * @brief 获取继电器数据缓存引用（供 REST handler 读取）
- */
-const RelayCache& data_cache_get_relay(int idx);
+const RelayCache&  data_cache_get_relay(int idx);
+float              data_cache_get_bus_v5();
+bool               data_cache_get_bus_v5_ok();

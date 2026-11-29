@@ -176,6 +176,7 @@ void SmartGateway::begin(const SmartGatewayConfig& config) {
     _mqttUsername = config.mqttUsername;
     _mqttPassword = config.mqttPassword;
 
+    _mqttClient.setBufferSize(1024);
     _mqttClient.setCallback(mqttCallback);
 
     // 保持 AP_STA 模式，确保 Web 配置后台热点稳定可用
@@ -409,22 +410,39 @@ void SmartGateway::handleMqttMessage(char* topic, byte* payload, unsigned int le
     }
 
     if (_sensorSource == SensorSource::MQTT && topicStr == _mqttSensorDataSub) {
-        Serial.print("MQTT RX ");
-        StaticJsonDocument<256> doc;
+        StaticJsonDocument<1024> doc;
         DeserializationError error = deserializeJson(doc, payload, length);
         if (!error) {
             const char* name = doc["name"] | "";
-            if (strcmp(name, stationName.c_str()) == 0) {
-                int32_t sensor1 = doc["sensor1"] | 0;
-                int32_t sensor2 = doc["sensor2"] | 0;
-                int32_t sensor3 = doc["sensor3"] | 0;
-                uint8_t stateByte = doc["state"] | 0;
+            int ver = doc["ver"] | 0;
+            if (ver == 2 && strcmp(name, stationName.c_str()) == 0) {
+                ThermalSensorPacket pkt = {};
+                pkt.busV5       = doc["bus_v5"] | 0.0f;
+                pkt.busV5Ok     = doc["bus_v5_ok"] | true;
+                pkt.activeCh    = doc["active_ch"] | 0;
+                pkt.calibrating = doc["calibrating"] | false;
+                JsonArray arr = doc["channels"].as<JsonArray>();
+                for (int i = 0; i < 3; i++) {
+                    pkt.tempC[i]     = NAN;
+                    pkt.coolRatio[i] = NAN;
+                    pkt.state[i]     = 2;
+                    pkt.heating[i]   = false;
+                    pkt.probeType[i] = 0;
+                    if (!arr.isNull() && i < (int)arr.size()) {
+                        JsonObject ch = arr[i];
+                        if (!ch["t_now"].isNull())      pkt.tempC[i]     = ch["t_now"].as<float>();
+                        if (!ch["cool_ratio"].isNull()) pkt.coolRatio[i] = ch["cool_ratio"].as<float>();
+                        pkt.state[i]     = ch["state"] | 2;
+                        pkt.heating[i]   = ch["heating"] | false;
+                        pkt.probeType[i] = ch["probe_type"] | 0;
+                    }
+                }
                 if (_sensorCb) {
-                    _sensorCb(sensor1, sensor2, sensor3, stateByte);
+                    _sensorCb(pkt);
                 }
             }
         } else {
-            Serial.print(F("[GATEWAY MQTT] Failed to parse sensor JSON: "));
+            Serial.print(F("[GATEWAY MQTT] Failed to parse thermal v2 JSON: "));
             Serial.println(error.f_str());
         }
         return;
@@ -461,38 +479,54 @@ void SmartGateway::setupBLE() {
     _pBLEScan->setWindow(99);
 }
 
-// 内部辅助：大端序 24 位有符号整型解码（补码符号扩展）
-static inline int32_t parse_int24_be(uint8_t b0, uint8_t b1, uint8_t b2) {
-    int32_t val = ((int32_t)b0 << 16) | ((int32_t)b1 << 8) | (int32_t)b2;
-    if (val & 0x800000) {
-        val |= (int32_t)0xFF000000;
-    }
-    return val;
+// 内部辅助：大端序 16 位有符号温度解码 (0.01°C, 0x8000 = NAN)
+static inline float parse_temp_i16_be(uint8_t hi, uint8_t lo) {
+    int16_t raw = (int16_t)(((uint16_t)hi << 8) | (uint16_t)lo);
+    if (raw == (int16_t)0x8000) return NAN;
+    return raw / 100.0f;
 }
 
 void SmartGateway::AdvertisedDeviceCallbacks::onResult(BLEAdvertisedDevice advertisedDevice) {
     if (_instance && advertisedDevice.getName() == _instance->_targetBleName.c_str()) {
         if (advertisedDevice.haveManufacturerData()) {
             std::string data = advertisedDevice.getManufacturerData();
-            // 13 字节（新版 24 位有符号原生数据直通协议）
-            if (data.length() == 13) {
+            // Thermal Pulse v2 紧凑 16 字节主广播单包协议
+            if (data.length() == 16) {
                 uint8_t cIdLsb = (uint8_t)data[0];
                 uint8_t cIdMsb = (uint8_t)data[1];
                 uint16_t cId = (cIdMsb << 8) | cIdLsb;
-                if (cId == _instance->_bleCompanyIdVal) {
-                    uint8_t seqNum = (uint8_t)data[12];
+                uint8_t ver  = (uint8_t)data[2];
+                if (cId == _instance->_bleCompanyIdVal && ver == 0x02) {
+                    uint8_t seqNum = (uint8_t)data[15];
                     if (seqNum != _instance->_lastSeqNum) {
                         _instance->_lastSeqNum = seqNum;
                         _instance->_bleConnected = true;
                         _instance->_lastBlePacketTime = millis();
 
-                        int32_t sensor1 = parse_int24_be((uint8_t)data[2], (uint8_t)data[3], (uint8_t)data[4]);
-                        int32_t sensor2 = parse_int24_be((uint8_t)data[5], (uint8_t)data[6], (uint8_t)data[7]);
-                        int32_t sensor3 = parse_int24_be((uint8_t)data[8], (uint8_t)data[9], (uint8_t)data[10]);
-                        uint8_t stateByte = (uint8_t)data[11];
+                        ThermalSensorPacket pkt = {};
+                        pkt.tempC[0] = parse_temp_i16_be((uint8_t)data[3], (uint8_t)data[4]);
+                        pkt.tempC[1] = parse_temp_i16_be((uint8_t)data[5], (uint8_t)data[6]);
+                        pkt.tempC[2] = parse_temp_i16_be((uint8_t)data[7], (uint8_t)data[8]);
+
+                        for (int i = 0; i < 3; i++) {
+                            uint8_t r = (uint8_t)data[9 + i];
+                            pkt.coolRatio[i] = (r == 0xFF) ? NAN : (r / 200.0f);
+                        }
+
+                        uint8_t statesByte = (uint8_t)data[12];
+                        uint8_t flagsByte  = (uint8_t)data[13];
+                        for (int i = 0; i < 3; i++) {
+                            pkt.state[i]     = (statesByte >> (i * 2)) & 0x03;
+                            pkt.heating[i]   = ((flagsByte >> i) & 0x01) != 0;
+                            pkt.probeType[i] = (flagsByte >> (i + 3)) & 0x01;
+                        }
+                        pkt.activeCh    = (statesByte >> 6) & 0x03;
+                        pkt.busV5Ok     = ((flagsByte >> 6) & 0x01) != 0;
+                        pkt.calibrating = ((flagsByte >> 7) & 0x01) != 0;
+                        pkt.busV5       = ((uint8_t)data[14]) / 20.0f;
 
                         if (_instance->_sensorCb) {
-                            _instance->_sensorCb(sensor1, sensor2, sensor3, stateByte);
+                            _instance->_sensorCb(pkt);
                         }
                     }
                 }

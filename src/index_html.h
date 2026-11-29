@@ -797,15 +797,21 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
                     return;
                 }
 
-                // 2. 更新 3 个 Relay/水泵控制通道
+                // 2. 更新 3 个 Relay/水泵控制通道（附带热脉冲温度/衰减比/故障态）
+                const stNames = { 0: '空管', 1: '有液', 2: '等待', 3: '故障' };
                 const relayGrid = document.getElementById('relay-grid');
                 relayGrid.innerHTML = '';
                 data.relays.forEach((r, idx) => {
+                    const s = (data.sensors && data.sensors[idx]) ? data.sensors[idx] : {};
+                    const tStr = (s.temp_c === null || s.temp_c === undefined) ? '--' : `${Number(s.temp_c).toFixed(2)} ℃`;
+                    const rStr = (s.cool_ratio === null || s.cool_ratio === undefined) ? '--' : `${(Number(s.cool_ratio) * 100).toFixed(1)}%`;
+                    const stStr = stNames[s.state] || '--';
+                    const stColor = s.state === 1 ? 'var(--accent-cyan)' : (s.state === 3 ? '#ff5252' : '#94a3b8');
                     const chDiv = document.createElement('div');
                     chDiv.className = `status-item ${r.active ? 'active-run' : ''}`;
                     chDiv.innerHTML = `
                         <div class="item-header">
-                            <span class="item-title">通道 #${r.id}</span>
+                            <span class="item-title">通道 #${r.id} ${s.heating ? '🔥' : ''}</span>
                             <div class="badge-list">
                                 <span class="badge ${r.active ? 'green' : 'gray'}">${r.active ? '采样中' : '空闲'}</span>
                                 <span class="badge ${r.pump_on ? 'orange' : 'gray'}">${r.pump_on ? '水泵开' : '水泵关'}</span>
@@ -814,7 +820,8 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
                         <div class="item-meta">
                             <div>当前阶段: <span>Stage ${r.stage}</span></div>
                             <div>累计开启: <span>${r.on_count} 次</span></div>
-                            <div>感应状态: <span>${r.detected ? '<span style="color: var(--accent-cyan);">有水</span>' : '无水'}</span></div>
+                            <div>热脉冲态: <span style="color: ${stColor};">${stStr}</span></div>
+                            <div>温度/衰减: <span>${tStr} / ${rStr}</span></div>
                         </div>
                     `;
                     relayGrid.appendChild(chDiv);

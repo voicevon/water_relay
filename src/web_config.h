@@ -23,9 +23,11 @@ String get_sta_ssid();
 String get_sta_password();
 
 /**
- * @brief 更新指定物理通道的实时传感器数据，供网页 API 查询
+ * @brief 更新指定物理通道的实时热脉冲传感器数据，供网页 API 查询
  */
-void web_config_update_sensor(int idx, int32_t raw_val, int32_t filtered, int32_t baseline, int32_t threshold, bool detected);
+void web_config_update_sensor(int idx, float temp_c, float cool_ratio,
+                              uint8_t state, bool heating, uint8_t probe_type, bool detected);
+void web_config_update_bus_v5(float bus_v5, bool bus_v5_ok);
 
 /**
  * @brief 更新继电器/水泵通道的实时状态，供网页 API 查询

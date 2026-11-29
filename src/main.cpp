@@ -20,8 +20,15 @@ const int STAGE_LED_PINS[10] = {
 //  全局对象与变量定义
 // ============================================================================
 
-// 3路传感器输入数据及有无水状态缓存 (数据计算已移至 sensor 节点，支持 int32_t)
-int32_t g_sensor_values[3] = {0, 0, 0};
+// 3路热脉冲传感器输入数据包及有无水状态缓存 (Thermal Pulse v2)
+ThermalSensorPacket g_thermal_pkt = {
+    { NAN, NAN, NAN },
+    { NAN, NAN, NAN },
+    { 2, 2, 2 },
+    { false, false, false },
+    { 0, 0, 0 },
+    0, 0.0f, true, false
+};
 bool g_sensor_states[3] = {false, false, false};
 
 // 3路水泵传感器对应的传感器物理通道映射关系
@@ -44,15 +51,12 @@ int lastStages[3] = {-1, -1, -1};
 //  网关事件回调处理
 // ============================================================================
 
-// 1. 接收到网关传感器数据 (含节点端判定好的状态位)
-void handleSensorData(int32_t sensor1, int32_t sensor2, int32_t sensor3, uint8_t stateByte) {
-    g_sensor_values[0] = sensor1;
-    g_sensor_values[1] = sensor2;
-    g_sensor_values[2] = sensor3;
-
-    g_sensor_states[0] = (stateByte & 0x01) != 0;
-    g_sensor_states[1] = (stateByte & 0x02) != 0;
-    g_sensor_states[2] = (stateByte & 0x04) != 0;
+// 1. 接收到网关热脉冲传感器数据 (仅 state == 1 LIQUID 触发有水，EMPTY/WAIT/FAULT 安全置 false)
+void handleSensorData(const ThermalSensorPacket& pkt) {
+    g_thermal_pkt = pkt;
+    for (int i = 0; i < 3; i++) {
+        g_sensor_states[i] = (pkt.state[i] == 1);
+    }
 }
 
 // 2. 接收到 MQTT 配置更改预期总时长
@@ -86,19 +90,30 @@ void publishStatus() {
     if (millis() - lastStatusPublish >= 30000) {
         lastStatusPublish = millis();
         
-        StaticJsonDocument<512> doc;
+        StaticJsonDocument<768> doc;
         doc["uptime_seconds"] = millis() / 1000;
-        doc["ble_connected"] = gateway.isBleConnected();
+        doc["ble_connected"]  = gateway.isBleConnected();
+        doc["bus_v5"]         = roundf(g_thermal_pkt.busV5 * 100.0f) / 100.0f;
+        doc["bus_v5_ok"]      = g_thermal_pkt.busV5Ok;
         
         JsonArray sensorsArr = doc.createNestedArray("sensors");
         for (int i = 0; i < 3; i++) {
+            int sCh = SENSOR_MAP[i];
             JsonObject chObj = sensorsArr.createNestedObject();
-            chObj["id"] = sensors[i].id;
-            chObj["active"] = sensors[i].active;
-            chObj["stage"] = sensors[i].currentStage;
-            chObj["pump_on"] = sensors[i].lastPumpState;
+            chObj["id"]       = sensors[i].id;
+            chObj["active"]   = sensors[i].active;
+            chObj["stage"]    = sensors[i].currentStage;
+            chObj["pump_on"]  = sensors[i].lastPumpState;
             chObj["on_count"] = sensors[i].onCount;
             chObj["detected"] = sensors[i].isDetected;
+            chObj["thermal_state"] = g_thermal_pkt.state[sCh];
+            chObj["heating"]       = g_thermal_pkt.heating[sCh];
+            if (!isnan(g_thermal_pkt.tempC[sCh])) {
+                chObj["temp_c"] = roundf(g_thermal_pkt.tempC[sCh] * 100.0f) / 100.0f;
+            }
+            if (!isnan(g_thermal_pkt.coolRatio[sCh])) {
+                chObj["cool_ratio"] = roundf(g_thermal_pkt.coolRatio[sCh] * 1000.0f) / 1000.0f;
+            }
         }
         
         String jsonPayload;
@@ -316,9 +331,17 @@ void loop() {
     lastMqttState = currentMqttState;
 
     // 5. 更新 Web 监控缓存数据
+    web_config_update_bus_v5(g_thermal_pkt.busV5, g_thermal_pkt.busV5Ok);
     for (int i = 0; i < 3; i++) {
-        // 仅保留 Raw 电容值及开关水状态
-        web_config_update_sensor(i, g_sensor_values[i], 0, 0, 0, g_sensor_states[i]);
+        web_config_update_sensor(
+            i,
+            g_thermal_pkt.tempC[i],
+            g_thermal_pkt.coolRatio[i],
+            g_thermal_pkt.state[i],
+            g_thermal_pkt.heating[i],
+            g_thermal_pkt.probeType[i],
+            g_sensor_states[i]
+        );
     }
     for (int i = 0; i < 3; i++) {
         int sensorCh = SENSOR_MAP[i];

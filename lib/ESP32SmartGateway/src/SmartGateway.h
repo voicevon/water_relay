@@ -46,10 +46,23 @@ struct SmartGatewayConfig {
     uint32_t mqttReconnectIntervalMs = 5000;
 };
 
+// 热脉冲传感器 3 通道解包结构 (Thermal Pulse v2)
+struct ThermalSensorPacket {
+    float   tempC[3];        // 实时温度 (℃, NAN = 离线)
+    float   coolRatio[3];    // 冷却衰减比 (0.0~1.0, NAN = 未出结果)
+    uint8_t state[3];        // 0=EMPTY, 1=LIQUID, 2=WAIT, 3=FAULT
+    bool    heating[3];      // 是否正在加热
+    uint8_t probeType[3];    // 0=STEEL, 1=CERAMIC
+    uint8_t activeCh;        // 当前轮巡通道 0..2
+    float   busV5;           // 5V 加热母线电压
+    bool    busV5Ok;         // 5V 母线正常
+    bool    calibrating;     // 是否正在空管调参
+};
+
 class SmartGateway {
 public:
-    // 事件回调函数指针定义 (支持 16位无符号及 24位有符号传感器读数)
-    typedef void (*SensorDataCallback)(int32_t sensor1, int32_t sensor2, int32_t sensor3, uint8_t stateByte);
+    // 事件回调函数指针定义 (Thermal Pulse v2)
+    typedef void (*SensorDataCallback)(const ThermalSensorPacket& pkt);
     typedef void (*ConfigDurationCallback)(int sensorId, float durationMinutes);
     typedef void (*ConfigPumpTimeCallback)(int sensorId, float pumpTimeSeconds);
 
