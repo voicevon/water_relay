@@ -70,7 +70,7 @@ void smartGatewayMqttTask(void* pvParameters) {
                 gw->_mqttClient.setServer(gw->_mqttBroker.c_str(), gw->_mqttPort);
             }
 
-            String clientId = "water_brain_client-" + String(random(0xffff), HEX);
+            String clientId = "water_relay_client-" + String(random(0xffff), HEX);
             Serial.println("[Gateway MQTT Task] Attempting connection to Broker...");
 
             bool success;
@@ -124,7 +124,7 @@ void smartGatewayMqttTask(void* pvParameters) {
 void SmartGateway::scanCompleteCB(BLEScanResults results) {
     BLEDevice::getScan()->clearResults(); // 清理扫描结果，释放内存
     if (_instance) {
-        _instance->_isScanning = false;
+        _instance->_isScanning.store(false);
     }
 }
 
@@ -133,9 +133,9 @@ SmartGateway::SmartGateway(SensorSource source)
     _instance = this;
     _mqttMutex = xSemaphoreCreateMutex();
     _lastSeqNum = -1;
-    _bleConnected = false;
-    _isScanning = false;
-    _lastBlePacketTime = 0;
+    _bleConnected.store(false);
+    _isScanning.store(false);
+    _lastBlePacketTime.store(0);
     _resolvedBrokerIp = IPAddress(0, 0, 0, 0);
 }
 
@@ -221,9 +221,35 @@ void SmartGateway::begin(const SmartGatewayConfig& config) {
 void SmartGateway::updateWifiCredentials(const String& ssid, const String& pass) {
     _wifiSsid = ssid;
     _wifiPassword = pass;
+    s_wifi_fail_count = 0;
+    _lastWifiReconnectAttempt = millis();
     WiFi.begin(_wifiSsid.c_str(), _wifiPassword.c_str());
     Serial.printf("[SmartGateway WiFi] Credentials updated, reconnecting to \"%s\"...\n",
                   _wifiSsid.c_str());
+}
+
+void SmartGateway::updateMqttConfig(const String& broker, uint16_t port,
+                                    const String& user, const String& pass,
+                                    const String& stationName) {
+    {
+        MqttLock lock(_mqttMutex);
+        if (lock.locked()) {
+            _mqttBroker   = broker;
+            _mqttPort     = port;
+            _mqttUsername = user;
+            _mqttPassword = pass;
+            _stationName  = stationName;
+            _resolvedBrokerIp = IPAddress(0, 0, 0, 0);
+            _lastDnsResolveMs = 0;
+            _lastMqttReconnectAttempt = 0;
+            if (_mqttClient.connected()) {
+                _mqttClient.disconnect();
+            }
+            _espClient.stop();
+        }
+    }
+    Serial.printf("[SmartGateway MQTT] Config updated (broker=%s:%u, station=%s), reconnecting...\n",
+                  broker.c_str(), port, stationName.c_str());
 }
 
 void SmartGateway::loop() {
@@ -272,30 +298,51 @@ void SmartGateway::loop() {
                 }
             } else {
                 // 已连接，维持保活
-                MqttLock lock(_mqttMutex);
-                if (lock.locked()) {
-                    _mqttClient.loop();
+                {
+                    MqttLock lock(_mqttMutex);
+                    if (lock.locked()) {
+                        _mqttClient.loop();
+                    }
+                }
+                if (_pendingRestart.load()) {
+                    delay(300);
+                    Serial.println("[SmartGateway MQTT] Rebooting Gateway ESP32 NOW...");
+                    ESP.restart();
                 }
             }
         }
     }
 
-    // 3. BLE 扫描处理
+    // 3. BLE 扫描处理（纯被动监听 + 跨核时间戳防下溢 + start 失败自恢复）
     if (_sensorSource == SensorSource::BLE) {
-        if (_pBLEScan && !_isScanning) {
-            _isScanning = true;
-            _pBLEScan->start(_bleScanDurationS, scanCompleteCB, false);
+        if (_pBLEScan && !_isScanning.load()) {
+            _isScanning.store(true);
+            if (!_pBLEScan->start(_bleScanDurationS, scanCompleteCB, false)) {
+                _isScanning.store(false);
+                Serial.println("[BLE DEBUG] Failed to start BLE scan, will retry.");
+            }
         }
 
-        if (_bleConnected && (now - _lastBlePacketTime > 15000)) {
-            _bleConnected = false;
-            Serial.println("[BLE DEBUG] BLE connection timeout, set status to disconnected.");
+        if (_bleConnected.load()) {
+            uint32_t bleNow = millis();
+            uint32_t lastPkt = _lastBlePacketTime.load();
+            if ((int32_t)(bleNow - lastPkt) > 15000) {
+                _bleConnected.store(false);
+                Serial.println("[BLE DEBUG] BLE connection timeout, set status to disconnected.");
+                if (_bleTimeoutCb) {
+                    _bleTimeoutCb();
+                }
+            }
         }
     }
 }
 
 void SmartGateway::onSensorData(SensorDataCallback cb) {
     _sensorCb = cb;
+}
+
+void SmartGateway::onBleTimeout(BleTimeoutCallback cb) {
+    _bleTimeoutCb = cb;
 }
 
 void SmartGateway::onConfigDuration(ConfigDurationCallback cb) {
@@ -341,7 +388,7 @@ bool SmartGateway::publishPhotoTake(const char* targetStation) {
 }
 
 bool SmartGateway::isBleConnected() const {
-    return _bleConnected;
+    return _bleConnected.load();
 }
 
 NetworkState SmartGateway::getNetworkState() {
@@ -390,15 +437,11 @@ void SmartGateway::handleMqttMessage(char* topic, byte* payload, unsigned int le
                     snprintf(ackBuf, sizeof(ackBuf),
                              "{\"cmd_id\":\"%s\",\"from\":\"relay\",\"action\":\"restart\",\"status\":\"accept\",\"event\":\"restarting\",\"name\":\"%s\"}",
                              cmd_id, stationName.c_str());
-                    {
-                        MqttLock lock(_mqttMutex);
-                        if (lock.locked() && _mqttClient.connected()) {
-                            _mqttClient.publish(respTopic.c_str(), ackBuf);
-                        }
+                    // handleMqttMessage 由 _mqttClient.loop() 在已持 _mqttMutex 上下文中调用，直接发布 ACK
+                    if (_mqttClient.connected()) {
+                        _mqttClient.publish(respTopic.c_str(), ackBuf);
                     }
-                    delay(300);
-                    Serial.println("[SmartGateway MQTT] Rebooting Gateway ESP32 NOW...");
-                    ESP.restart();
+                    _pendingRestart.store(true);
                     return;
                 }
             }
@@ -474,9 +517,10 @@ void SmartGateway::setupBLE() {
     BLEDevice::init("");
     _pBLEScan = BLEDevice::getScan();
     _pBLEScan->setAdvertisedDeviceCallbacks(new AdvertisedDeviceCallbacks(), true);
-    _pBLEScan->setActiveScan(true);
+    // 纯被动扫描：只收听主广播，不发送 SCAN_REQ，兼顾 WiFi AP_STA 共存
+    _pBLEScan->setActiveScan(false);
     _pBLEScan->setInterval(100);
-    _pBLEScan->setWindow(99);
+    _pBLEScan->setWindow(50);
 }
 
 // 内部辅助：大端序 16 位有符号温度解码 (0.01°C, 0x8000 = NAN)
@@ -498,10 +542,10 @@ void SmartGateway::AdvertisedDeviceCallbacks::onResult(BLEAdvertisedDevice adver
                 uint8_t ver  = (uint8_t)data[2];
                 if (cId == _instance->_bleCompanyIdVal && ver == 0x02) {
                     uint8_t seqNum = (uint8_t)data[15];
-                    if (seqNum != _instance->_lastSeqNum) {
-                        _instance->_lastSeqNum = seqNum;
-                        _instance->_bleConnected = true;
-                        _instance->_lastBlePacketTime = millis();
+                    if ((int)seqNum != _instance->_lastSeqNum) {
+                        _instance->_lastSeqNum = (int)seqNum;
+                        _instance->_lastBlePacketTime.store(millis());
+                        _instance->_bleConnected.store(true);
 
                         ThermalSensorPacket pkt = {};
                         pkt.tempC[0] = parse_temp_i16_be((uint8_t)data[3], (uint8_t)data[4]);

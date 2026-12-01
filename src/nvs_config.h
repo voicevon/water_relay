@@ -9,6 +9,17 @@
 void nvs_config_init();
 
 /**
+ * @brief 配置读取接口（从内存缓存返回 NVS 持久化值）
+ */
+String get_sta_ssid();
+String get_sta_password();
+String get_station_name();
+String get_mqtt_broker();
+int    get_mqtt_port();
+String get_mqtt_user();
+String get_mqtt_pass();
+
+/**
  * @brief 配置写入接口 — 供 REST POST handler 调用
  *        返回 true = 值已更新并写入 NVS；false = 无变化或非法值
  */

@@ -63,6 +63,7 @@ class SmartGateway {
 public:
     // 事件回调函数指针定义 (Thermal Pulse v2)
     typedef void (*SensorDataCallback)(const ThermalSensorPacket& pkt);
+    typedef void (*BleTimeoutCallback)();
     typedef void (*ConfigDurationCallback)(int sensorId, float durationMinutes);
     typedef void (*ConfigPumpTimeCallback)(int sensorId, float pumpTimeSeconds);
 
@@ -74,12 +75,18 @@ public:
 
     // 立即更新 WiFi 凭据并重连（Web 配置保存后调用，无需重启）
     void updateWifiCredentials(const String& ssid, const String& pass);
+
+    // 立即更新 MQTT 与站点配置并断开旧连接触发热重连（无需重启）
+    void updateMqttConfig(const String& broker, uint16_t port,
+                          const String& user, const String& pass,
+                          const String& stationName);
     
     // 心跳维护函数，需在主循环中非阻塞调用
     void loop();
 
     // 注册事件回调
     void onSensorData(SensorDataCallback cb);
+    void onBleTimeout(BleTimeoutCallback cb);
     void onConfigDuration(ConfigDurationCallback cb);
     void onConfigPumpTime(ConfigPumpTimeCallback cb);
 
@@ -98,13 +105,14 @@ public:
     NetworkState getNetworkState();
 
     // 更新扫描状态
-    void setScanning(bool val) { _isScanning = val; }
+    void setScanning(bool val) { _isScanning.store(val); }
 
 private:
     static SmartGateway* _instance;
     SensorSource _sensorSource;
     
     SensorDataCallback _sensorCb = nullptr;
+    BleTimeoutCallback _bleTimeoutCb = nullptr;
     ConfigDurationCallback _durationCb = nullptr;
     ConfigPumpTimeCallback _pumpTimeCb = nullptr;
 
@@ -134,10 +142,11 @@ private:
     unsigned long _lastMqttReconnectAttempt = 0;
     unsigned long _lastWifiReconnectAttempt = 0;
 
-    uint8_t _lastSeqNum = -1;
-    bool _bleConnected = false;
-    bool _isScanning = false;
-    uint32_t _lastBlePacketTime = 0;
+    int _lastSeqNum = -1;
+    std::atomic<bool> _bleConnected{false};
+    std::atomic<bool> _isScanning{false};
+    std::atomic<uint32_t> _lastBlePacketTime{0};
+    std::atomic<bool> _pendingRestart{false};
 
     void setupBLE();
     IPAddress resolveBrokerIp();

@@ -3,6 +3,7 @@
 #include "data_cache.h"
 #include "index_html.h"
 #include "config.h"
+#include <ArduinoJson.h>
 #include <WiFi.h>
 #include <WebServer.h>
 
@@ -41,95 +42,102 @@ extern SamplingController sensors[3];
 
 // GET /api/data — 返回实时网关状态及传感器/继电器数据
 static void handle_get_data() {
-    String json = "{";
-    // WiFi 连接状态
-    json += "\"station\":\"" + get_station_name() + "\",";
-    json += "\"ssid\":\""    + (WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("")) + "\",";
-    json += "\"ip\":\""      + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("")) + "\",";
-    json += "\"rssi\":"      + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0) + ",";
-    json += "\"wifi_connected\":" + String((WiFi.status() == WL_CONNECTED) ? "true" : "false") + ",";
-    json += "\"mqtt_connected\":" + String((gateway.getNetworkState() == STATE_MQTT_CONNECTED) ? "true" : "false") + ",";
+    StaticJsonDocument<1536> doc;
+    bool wifiOk = (WiFi.status() == WL_CONNECTED);
 
+    doc["station"]        = get_station_name();
+    doc["ssid"]           = wifiOk ? WiFi.SSID() : "";
+    doc["ip"]             = wifiOk ? WiFi.localIP().toString() : "";
+    doc["rssi"]           = wifiOk ? WiFi.RSSI() : 0;
+    doc["wifi_connected"] = wifiOk;
+    doc["mqtt_connected"] = (gateway.getNetworkState() == STATE_MQTT_CONNECTED);
+    doc["bus_v5"]         = roundf(data_cache_get_bus_v5() * 100.0f) / 100.0f;
+    doc["bus_v5_ok"]      = data_cache_get_bus_v5_ok();
 
-    // 3路热脉冲传感器输入状态
-    json += "\"bus_v5\":"    + String(data_cache_get_bus_v5(), 2) + ",";
-    json += "\"bus_v5_ok\":" + String(data_cache_get_bus_v5_ok() ? "true" : "false") + ",";
-    json += "\"sensors\":[";
+    JsonArray sensorsArr = doc.createNestedArray("sensors");
     for (int i = 0; i < 3; i++) {
         const SensorCache& s = data_cache_get_sensor(i);
-        json += "{";
-        json += "\"temp_c\":"     + ((isnan(s.temp_c) || isinf(s.temp_c)) ? String("null") : String(s.temp_c, 2)) + ",";
-        json += "\"cool_ratio\":" + ((isnan(s.cool_ratio) || isinf(s.cool_ratio)) ? String("null") : String(s.cool_ratio, 3)) + ",";
-        json += "\"state\":"      + String(s.state) + ",";
-        json += "\"heating\":"    + String(s.heating ? "true" : "false") + ",";
-        json += "\"probe_type\":" + String(s.probe_type) + ",";
-        json += "\"detected\":"   + String(s.detected ? "true" : "false");
-        json += "}";
-        if (i < 2) json += ",";
+        JsonObject obj = sensorsArr.createNestedObject();
+        if (isnan(s.temp_c) || isinf(s.temp_c)) obj["temp_c"] = nullptr;
+        else obj["temp_c"] = roundf(s.temp_c * 100.0f) / 100.0f;
+        if (isnan(s.cool_ratio) || isinf(s.cool_ratio)) obj["cool_ratio"] = nullptr;
+        else obj["cool_ratio"] = roundf(s.cool_ratio * 1000.0f) / 1000.0f;
+        obj["state"]      = s.state;
+        obj["heating"]    = s.heating;
+        obj["probe_type"] = s.probe_type;
+        obj["detected"]   = s.detected;
     }
-    json += "],";
 
-    // 3路继电器/水泵通道状态
-    json += "\"relays\":[";
+    JsonArray relaysArr = doc.createNestedArray("relays");
     for (int i = 0; i < 3; i++) {
         const RelayCache& r = data_cache_get_relay(i);
-        json += "{";
-        json += "\"id\":"       + String(i + 1) + ",";
-        json += "\"active\":"   + String(r.active ? "true" : "false") + ",";
-        json += "\"stage\":"    + String(r.stage) + ",";
-        json += "\"pump_on\":"  + String(r.pump_on ? "true" : "false") + ",";
-        json += "\"on_count\":" + String(r.on_count) + ",";
-        json += "\"detected\":" + String(r.detected ? "true" : "false");
-        json += "}";
-        if (i < 2) json += ",";
+        JsonObject obj = relaysArr.createNestedObject();
+        obj["id"]       = i + 1;
+        obj["active"]   = r.active;
+        obj["stage"]    = r.stage;
+        obj["pump_on"]  = r.pump_on;
+        obj["on_count"] = r.on_count;
+        obj["detected"] = r.detected;
     }
-    json += "]";
-    json += "}";
+
+    String json;
+    serializeJson(doc, json);
     s_server.send(200, "application/json", json);
 }
 
 // GET /api/sysconfig — 返回系统与网络配置
 static void handle_get_sysconfig() {
-    String json = "{";
-    json += "\"ssid\":\""      + get_sta_ssid() + "\",";
-    json += "\"pass\":\""      + get_sta_password() + "\",";
-    json += "\"name\":\""      + get_station_name() + "\",";
-    json += "\"broker\":\""    + get_mqtt_broker() + "\",";
-    json += "\"port\":"        + String(get_mqtt_port()) + ",";
-    json += "\"user\":\""      + get_mqtt_user() + "\",";
-    json += "\"pass_mqtt\":\"" + get_mqtt_pass() + "\"";
-    json += "}";
+    StaticJsonDocument<512> doc;
+    doc["ssid"]      = get_sta_ssid();
+    doc["pass"]      = get_sta_password();
+    doc["name"]      = get_station_name();
+    doc["broker"]    = get_mqtt_broker();
+    doc["port"]      = get_mqtt_port();
+    doc["user"]      = get_mqtt_user();
+    doc["pass_mqtt"] = get_mqtt_pass();
+
+    String json;
+    serializeJson(doc, json);
     s_server.send(200, "application/json", json);
 }
 
 // POST /api/sysconfig — 保存系统配置到 NVS
 static void handle_post_sysconfig() {
-    bool changed = false;
-    if (s_server.hasArg("ssid"))      changed |= nvs_set_sta_ssid(s_server.arg("ssid"));
-    if (s_server.hasArg("password"))  changed |= nvs_set_sta_password(s_server.arg("password"));
-    if (s_server.hasArg("name"))      changed |= nvs_set_station_name(s_server.arg("name"));
-    if (s_server.hasArg("broker"))    changed |= nvs_set_mqtt_broker(s_server.arg("broker"));
-    if (s_server.hasArg("port"))      changed |= nvs_set_mqtt_port(s_server.arg("port").toInt());
-    if (s_server.hasArg("user"))      changed |= nvs_set_mqtt_user(s_server.arg("user"));
-    if (s_server.hasArg("pass_mqtt")) changed |= nvs_set_mqtt_pass(s_server.arg("pass_mqtt"));
+    bool wifiChanged = false;
+    bool mqttChanged = false;
 
-    if (changed) {
-        Serial.println("[WebConfig] System & Network credentials updated to NVS.");
-        // 立即应用新 WiFi 配置：无需等待下一轮重连或重启
+    if (s_server.hasArg("ssid"))      wifiChanged |= nvs_set_sta_ssid(s_server.arg("ssid"));
+    if (s_server.hasArg("password"))  wifiChanged |= nvs_set_sta_password(s_server.arg("password"));
+    if (s_server.hasArg("name"))      mqttChanged |= nvs_set_station_name(s_server.arg("name"));
+    if (s_server.hasArg("broker"))    mqttChanged |= nvs_set_mqtt_broker(s_server.arg("broker"));
+    if (s_server.hasArg("port"))      mqttChanged |= nvs_set_mqtt_port(s_server.arg("port").toInt());
+    if (s_server.hasArg("user"))      mqttChanged |= nvs_set_mqtt_user(s_server.arg("user"));
+    if (s_server.hasArg("pass_mqtt")) mqttChanged |= nvs_set_mqtt_pass(s_server.arg("pass_mqtt"));
+
+    if (wifiChanged) {
+        Serial.println("[WebConfig] WiFi credentials updated to NVS.");
         gateway.updateWifiCredentials(get_sta_ssid(), get_sta_password());
+    }
+    if (mqttChanged) {
+        Serial.println("[WebConfig] MQTT & station config updated to NVS.");
+        gateway.updateMqttConfig(get_mqtt_broker(), (uint16_t)get_mqtt_port(),
+                                 get_mqtt_user(), get_mqtt_pass(), get_station_name());
     }
     s_server.send(200, "text/plain", "OK");
 }
 
 // GET /api/scan — 扫描附近 WiFi 并按信号强度排序返回
 static void handle_wifi_scan() {
+    constexpr int MAX_SCAN_SORT = 64;
     int n = WiFi.scanNetworks(false, false);
-    String json = "{\"networks\":[";
+    StaticJsonDocument<1536> doc;
+    JsonArray nets = doc.createNestedArray("networks");
     if (n > 0) {
-        int indices[n];
-        for (int i = 0; i < n; i++) indices[i] = i;
-        for (int i = 0; i < n - 1; i++) {
-            for (int j = i + 1; j < n; j++) {
+        int total = n < MAX_SCAN_SORT ? n : MAX_SCAN_SORT;
+        int indices[MAX_SCAN_SORT];
+        for (int i = 0; i < total; i++) indices[i] = i;
+        for (int i = 0; i < total - 1; i++) {
+            for (int j = i + 1; j < total; j++) {
                 if (WiFi.RSSI(indices[j]) > WiFi.RSSI(indices[i])) {
                     int temp = indices[i];
                     indices[i] = indices[j];
@@ -137,31 +145,32 @@ static void handle_wifi_scan() {
                 }
             }
         }
-        int count = n < 15 ? n : 15;
+        int count = total < 15 ? total : 15;
         for (int i = 0; i < count; i++) {
             int idx = indices[i];
-            json += "{";
-            json += "\"ssid\":\"" + WiFi.SSID(idx) + "\",";
-            json += "\"rssi\":"   + String(WiFi.RSSI(idx));
-            json += "}";
-            if (i < count - 1) json += ",";
+            JsonObject obj = nets.createNestedObject();
+            obj["ssid"] = WiFi.SSID(idx);
+            obj["rssi"] = WiFi.RSSI(idx);
         }
     }
-    json += "]}";
     WiFi.scanDelete();
+    String json;
+    serializeJson(doc, json);
     s_server.send(200, "application/json", json);
 }
 
 // GET /api/paramconfig — 返回各个通道的预计流量时间(分钟)与水泵动作时长(秒)
 static void handle_get_paramconfig() {
-    String json = "{";
-    json += "\"dur_0\":"  + String(get_expected_dur(0) / 60.0f) + ",";
-    json += "\"pump_0\":" + String(get_pump_work_sec(0)) + ",";
-    json += "\"dur_1\":"  + String(get_expected_dur(1) / 60.0f) + ",";
-    json += "\"pump_1\":" + String(get_pump_work_sec(1)) + ",";
-    json += "\"dur_2\":"  + String(get_expected_dur(2) / 60.0f) + ",";
-    json += "\"pump_2\":" + String(get_pump_work_sec(2));
-    json += "}";
+    StaticJsonDocument<256> doc;
+    doc["dur_0"]  = get_expected_dur(0) / 60.0f;
+    doc["pump_0"] = get_pump_work_sec(0);
+    doc["dur_1"]  = get_expected_dur(1) / 60.0f;
+    doc["pump_1"] = get_pump_work_sec(1);
+    doc["dur_2"]  = get_expected_dur(2) / 60.0f;
+    doc["pump_2"] = get_pump_work_sec(2);
+
+    String json;
+    serializeJson(doc, json);
     s_server.send(200, "application/json", json);
 }
 
@@ -211,12 +220,10 @@ void web_config_init() {
     s_server.on("/", HTTP_GET, []() {
         s_server.send_P(200, "text/html", INDEX_HTML);
     });
-    s_server.on("/api/data",      HTTP_GET,  handle_get_data);
-    s_server.on("/api/sysconfig", HTTP_GET,  handle_get_sysconfig);
-    s_server.on("/api/sysconfig", HTTP_POST, handle_post_sysconfig);
-    s_server.on("/api/wifi",      HTTP_GET,  handle_get_sysconfig);   // 兼容旧接口
-    s_server.on("/api/wifi",      HTTP_POST, handle_post_sysconfig);  // 兼容旧接口
-    s_server.on("/api/scan",      HTTP_GET,  handle_wifi_scan);
+    s_server.on("/api/data",        HTTP_GET,  handle_get_data);
+    s_server.on("/api/sysconfig",   HTTP_GET,  handle_get_sysconfig);
+    s_server.on("/api/sysconfig",   HTTP_POST, handle_post_sysconfig);
+    s_server.on("/api/scan",        HTTP_GET,  handle_wifi_scan);
     s_server.on("/api/paramconfig", HTTP_GET,  handle_get_paramconfig);
     s_server.on("/api/paramconfig", HTTP_POST, handle_post_paramconfig);
 

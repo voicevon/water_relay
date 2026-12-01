@@ -22,9 +22,9 @@ public:
     bool active;                 // 采样流程是否处于执行中 (Stage 2~9 为 true，Stage 1和10 空闲/结束为 false)
     bool isDetected;             // 当前传感器是否检测到有水
     bool lastPumpState;          // 上一次水泵开启状态（用于防抖判定及计数）
-    uint32_t onCount;            // 本次周期内水泵累计开启次数
-    uint32_t offCount;           // 本次周期内水泵累计关闭次数
-    uint32_t stageStartTime;     // 记录当前阶段开始的时间戳（秒）
+    uint32_t onCount;            // 开机以来水泵累计开启次数
+    uint32_t offCount;           // 开机以来水泵累计关闭次数
+    uint32_t stageStartTime;     // 记录当前阶段开始的时间戳（秒，供 MQTT 上报）
 
     /**
      * @brief 构造函数
@@ -49,8 +49,11 @@ public:
 
 private:
     uint32_t restTime;       // 计算出的休眠时长
+    uint32_t stageStartMs;   // 当前阶段起始时间戳（毫秒，用于免疫 32 位 millis() 回绕）
+    bool     isDryTracking;  // 是否正在统计连续失水时长
+    uint32_t dryStartMs;     // 连续失水起始时间戳（毫秒）
 
-    void transitionTo(int targetStage, uint32_t nowSec);
+    void transitionTo(int targetStage, uint32_t nowMs);
     void calculateStages();
 };
 

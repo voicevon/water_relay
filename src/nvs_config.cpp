@@ -23,7 +23,10 @@ static const char NVS_KEY_DUR_1[]     = "dur_1";
 static const char NVS_KEY_PUMP_1[]    = "pump_1";
 static const char NVS_KEY_DUR_2[]     = "dur_2";
 static const char NVS_KEY_PUMP_2[]    = "pump_2";
-static const char NVS_KEY_BUILD_TIME[]= "bld_time";
+static const char NVS_KEY_CFG_VER[]   = "cfg_ver";
+
+// 显式 NVS 配置结构版本号：仅在首次烧录或主动递增版本号时重置为出厂默认值
+static constexpr uint32_t NVS_CONFIG_VERSION = 1;
 
 // ============================================================
 //  配置项内存缓存（内部私有）
@@ -77,7 +80,7 @@ void nvs_reset_to_factory_defaults() {
     s_prefs.putUInt(NVS_KEY_PUMP_1,      s_pump_work_sec[1]);
     s_prefs.putUInt(NVS_KEY_PUMP_2,      s_pump_work_sec[2]);
 
-    s_prefs.putString(NVS_KEY_BUILD_TIME, __DATE__ " " __TIME__);
+    s_prefs.putUInt(NVS_KEY_CFG_VER, NVS_CONFIG_VERSION);
     Serial.println("[NvsConfig] Factory defaults successfully written to NVS.");
 }
 
@@ -87,16 +90,15 @@ void nvs_reset_to_factory_defaults() {
 void nvs_config_init() {
     s_prefs.begin(NVS_NAMESPACE, false);
 
-    const char current_build[] = __DATE__ " " __TIME__;
-    String saved_build = s_prefs.getString(NVS_KEY_BUILD_TIME, "");
+    uint32_t saved_ver = s_prefs.getUInt(NVS_KEY_CFG_VER, 0);
 
-    if (saved_build != current_build) {
-        Serial.printf("[NvsConfig] New firmware build detected (Saved: '%s' vs Current: '%s').\n",
-                      saved_build.c_str(), current_build);
+    if (saved_ver != NVS_CONFIG_VERSION) {
+        Serial.printf("[NvsConfig] Config version mismatch (Saved: %u vs Current: %u).\n",
+                      saved_ver, NVS_CONFIG_VERSION);
         nvs_reset_to_factory_defaults();
     } else {
-        Serial.printf("[NvsConfig] Firmware build unchanged ('%s'). Retaining existing config.\n",
-                      current_build);
+        Serial.printf("[NvsConfig] Config version v%u matched. Retaining existing config.\n",
+                      NVS_CONFIG_VERSION);
         s_sta_ssid     = s_prefs.getString(NVS_KEY_SSID,      FACTORY_WIFI_SSID);
         s_sta_password = s_prefs.getString(NVS_KEY_PASS,      FACTORY_WIFI_PASSWORD);
         s_sta_name     = s_prefs.getString(NVS_KEY_NAME,      FACTORY_DEVICE_NAME);
@@ -123,7 +125,7 @@ void nvs_config_init() {
 }
 
 // ============================================================
-//  Getter 实现（函数声明在 web_config.h）
+//  Getter 实现（函数声明在 nvs_config.h）
 // ============================================================
 String get_sta_ssid()      { return s_sta_ssid; }
 String get_sta_password()  { return s_sta_password; }

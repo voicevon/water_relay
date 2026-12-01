@@ -1,3 +1,5 @@
+> **[已归档 / Archived]** 本方案（`ESP32WifiMqttManager` 独立 Submodule + 阿里云 HTTP-DNS）未被当前 `water_relay` 采用，实际网络与 BLE 网关实现已由内置库 `lib/ESP32SmartGateway` 替代。最新架构与协议请以 [`docs/prd.md`](../prd.md) 为准。
+
 # ESP32 统一 WiFi/MQTT 连接管理库设计方案
 
 本方案旨在设计并实现一个通用的 ESP32 WiFi 与 MQTT 连接管理类库 `ESP32WifiMqttManager`，用以整合 `water_relay`、`water_camera` 和 `water_sensor_touchpin` 三个项目中的网络连接与重连逻辑。

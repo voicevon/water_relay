@@ -1,149 +1,166 @@
-# ESP32 主控接收器 (water_brain) 产品需求文档 (PRD)
+# ESP32 水采样控制与智能网关节点 (`water_relay`) 产品需求与协议文档 (PRD)
+
+> 本文档以 `src/config.h`、`src/SamplingController.cpp`、`src/web_config.cpp` 及 `lib/ESP32SmartGateway` 为唯一真理源（SSOT）。
+
+---
 
 ## 1. 项目概述
-本项目设计并开发一个基于 **ESP32** 微控制器的水控制系统主控接收节点（`water_brain`）。
-该节点通过 BLE（低功耗蓝牙）扫描接收来自传感器节点（`water_sensor_touchpin`，设备名称为 `FengBLE`）广播的 4 通道电容式触摸传感器原始数值。主控在本地对这些数值进行自适应滤波和门限计算以判定是否检测到液体，并运行 **10 步采样控制算法**。
-主控节点通过 **HC595 串口级联扩展芯片** 控制 **16** 路开关，其中包括 **3 路水泵继电器** 以及 **13 路状态 LED 指示灯**，以驱动水泵和显示系统运行状态。同时，系统支持 WiFi 接入及 MQTT 通信，可远程监控运行状态并动态调整配置参数。
+
+`water_relay` 是基于 **ESP32 (`esp32dev`, `huge_app.csv`)** 的水采样主控与网关节点：
+1. 通过纯被动 BLE 扫描接收热脉冲液位传感器（`water_sensor_thermal`，广播名称 `FengBLE`）发送的 **Thermal Pulse v2** 16 字节主广播单包。
+2. 对 3 路通道分别运行独立的 **10 步采样与排空状态机（Stage 1 ~ 10）**，通过 ESP32 原生 GPIO 直接控制 **3 路水泵继电器**、**3 路通道有水指示灯**、**10 路状态机阶段指示灯** 及 **1 路板载网络状态 LED**。
+3. 通过内置 `ESP32SmartGateway` 库维护 `WIFI_AP_STA` 双模网络与异步 MQTT 通信，支持状态上报、相机拍照联动、远程参数下发与远程重启。
+4. 内置端口 80 Web 服务器与 NVS 持久化配置层，支持局域网或直连热点 `AP_Relay` 完成实时监控与参数热更新。
 
 ---
 
-## 2. 硬件架构与引脚配置
+## 2. 硬件架构与原生 GPIO 引脚分配
 
-### 2.1 16路原生 GPIO 直接输出引脚分配表
-本项目取消使用 HC595 移位寄存器芯片，改用 ESP32 的 16 个原生 GPIO 引脚作为数字输出直接控制水泵和指示灯：
+所有引脚均定义于 `src/config.h`：
 
-| 功能定义 | GPIO 引脚 | 输出对象 | 安全说明与设计注意事项 |
-| :--- | :---: | :--- | :--- |
-| **Relay 0** | **GPIO 25** | 水泵继电器 0 | A 类引脚，无任何引导或复位启动限制 |
-| **Relay 1** | **GPIO 26** | 水泵继电器 1 | A 类引脚，无任何引导或复位启动限制 |
-| **Relay 2** | **GPIO 27** | 水泵继电器 2 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Ch0** | **GPIO 13** | 传感器通道 0 状态指示灯 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Ch1** | **GPIO 14** | 传感器通道 1 状态指示灯 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Ch2** | **GPIO 4**  | 传感器通道 2 状态指示灯 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Stage 0** | **GPIO 16** | 阶段 0 (空闲) 指示灯 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Stage 1** | **GPIO 17** | 阶段 1 (待稳) 指示灯 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Stage 2** | **GPIO 18** | 阶段 2 (取头样) 指示灯 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Stage 3** | **GPIO 19** | 阶段 3 (延时 1) 指示灯 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Stage 4** | **GPIO 21** | 阶段 4 (取中样) 指示灯 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Stage 5** | **GPIO 22** | 阶段 5 (延时 2) 指示灯 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Stage 6** | **GPIO 23** | 阶段 6 (取尾样) 指示灯 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Stage 7** | **GPIO 32** | 阶段 7 (等信号丢) 指示灯 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Stage 8** | **GPIO 33** | 阶段 8 (排空) 指示灯 | A 类引脚，无任何引导或复位启动限制 |
-| **LED Stage 9** | **GPIO 5**  | 阶段 9 (结束) 指示灯 | B 类引脚，上电默认为 HIGH，建议接 active-high 负载 |
+| 功能定义 | 宏定义 | GPIO | 驱动电平 / 说明 |
+| :--- | :--- | :---: | :--- |
+| **水泵继电器 0 (通道 1)** | `RELAY_PIN_CH0` | **18** | 低电平有效 (`RELAY_ON = LOW`, `RELAY_OFF = HIGH`) |
+| **水泵继电器 1 (通道 2)** | `RELAY_PIN_CH1` | **19** | 低电平有效 (`RELAY_ON = LOW`, `RELAY_OFF = HIGH`) |
+| **水泵继电器 2 (通道 3)** | `RELAY_PIN_CH2` | **21** | 低电平有效 (`RELAY_ON = LOW`, `RELAY_OFF = HIGH`) |
+| **通道 0 有水指示灯** | `LED_PIN_CH0` | **13** | 高电平点亮 (`detected == true`) |
+| **通道 1 有水指示灯** | `LED_PIN_CH1` | **14** | 高电平点亮 (`detected == true`) |
+| **通道 2 有水指示灯** | `LED_PIN_CH2` | **4** | 高电平点亮 (`detected == true`) |
+| **阶段 1 指示灯 (空闲)** | `LED_PIN_STAGE_0` | **16** | 高电平点亮 |
+| **阶段 2 指示灯 (待稳)** | `LED_PIN_STAGE_1` | **17** | 高电平点亮 |
+| **阶段 3 指示灯 (取头样)** | `LED_PIN_STAGE_2` | **25** | 高电平点亮 |
+| **阶段 4 指示灯 (延时 1)** | `LED_PIN_STAGE_3` | **26** | 高电平点亮 |
+| **阶段 5 指示灯 (取中样)** | `LED_PIN_STAGE_4` | **27** | 高电平点亮 |
+| **阶段 6 指示灯 (延时 2)** | `LED_PIN_STAGE_5` | **22** | 高电平点亮 |
+| **阶段 7 指示灯 (取尾样)** | `LED_PIN_STAGE_6` | **23** | 高电平点亮 |
+| **阶段 8 指示灯 (等信号丢)** | `LED_PIN_STAGE_7` | **32** | 高电平点亮 |
+| **阶段 9 指示灯 (排空)** | `LED_PIN_STAGE_8` | **33** | 高电平点亮 |
+| **阶段 10 指示灯 (结束)** | `LED_PIN_STAGE_9` | **5** | 高电平点亮（上电默认 HIGH 的 Strapping 引脚，初始化置 LOW） |
+| **板载网络状态 LED** | `STATUS_LED_PIN` | **2** | WiFi 未连常灭；WiFi 已连/MQTT 未连 2s 周期闪；WiFi+MQTT 已连 1s 周期闪 |
 
-*注：以上引脚映射可在 `config.h` 中灵活调整。GPIO 12、GPIO 0、GPIO 2 等存在引导拉低/拉高限制的引脚在方案中已完全留空以确保 100% 稳定的烧录和引导。*
+> 注：10 路阶段指示灯为三通道共享显示，优先指示索引最小的活跃通道（通道 1 > 2 > 3），全空闲时显示通道 1 阶段。
 
 ---
 
-## 3. BLE 数据解析与通道对齐关系
+## 3. BLE 接收协议 (Thermal Pulse v2, 16 字节主广播单包)
 
-传感器节点 `FengBLE` 广播 4 个通道的数据。主控只需要控制 3 个物理水泵。因此在 `config.h` 中必须定义一个对齐映射表，指定哪三个传感器通道映射到这三个水泵通道。
-
-### 3.1 对齐宏定义
+### 3.1 通道映射 (`src/config.h`)
 ```cpp
-// 传感器通道 (0~3) 到 继电器/泵通道 (0~2) 的映射
-#define SENSOR_MAP_PUMP_0   3   // UI Ch4 (物理 Ch3) 映射到水泵继电器 0
-#define SENSOR_MAP_PUMP_1   2   // UI Ch3 (物理 Ch2) 映射到水泵继电器 1
-#define SENSOR_MAP_PUMP_2   1   // UI Ch2 (物理 Ch1) 映射到水泵继电器 2
+#define SENSOR_MAP_PUMP_0   0   // 物理 Ch0 -> 水泵继电器 0 (通道 1)
+#define SENSOR_MAP_PUMP_1   1   // 物理 Ch1 -> 水泵继电器 1 (通道 2)
+#define SENSOR_MAP_PUMP_2   2   // 物理 Ch2 -> 水泵继电器 2 (通道 3)
 ```
 
-### 3.2 厂商自定义数据载荷结构 (共 11 字节)
-| 字节偏移 | 字段名称 | 数据类型 | 字节序 | 描述 |
-| :---: | :--- | :---: | :---: | :--- |
-| **0** | Company ID LSB | uint8_t | 小端序 | `0xFF` (与 MSB 组成 0xFFFF) |
-| **1** | Company ID MSB | uint8_t | 小端序 | `0xFF` |
-| **2~3** | Ch0 Raw Value | uint16_t | 大端序 | 传感器通道 0 原始触摸电容 |
-| **4~5** | Ch1 Raw Value | uint16_t | 大端序 | 传感器通道 1 原始触摸电容 |
-| **6~7** | Ch2 Raw Value | uint16_t | 大端序 | 传感器通道 2 原始触摸电容 |
-| **8~9** | Ch3 Raw Value | uint16_t | 大端序 | 传感器通道 3 原始触摸电容 |
-| **10** | Sequence Number | uint8_t | - | 递增序列号（用于包去重判定） |
+### 3.2 厂商自定义数据载荷结构 (共 16 字节)
+设备名过滤：`FengBLE`；被动扫描（`setActiveScan(false)`，周期 5s）。
 
----
-
-## 4. 信号滤波与自适应基准判定算法
-
-为应对硬件漂移、环境干扰及探针接触面变化，主控本地独立运行数字滤波器和自适应阈值追踪算法。
-
-### 4.1 滤波与基准跟踪定义
-针对每个通道的电容值：
-1. **滤波后数值 (filteredValue)**：维护长度为 `50` 的滑动均值窗口：
-   $$\text{filteredValue} = \frac{1}{50} \sum_{i=0}^{49} \text{rawHistory}[i]$$
-2. **基准追踪线 (baseline)**：维护长度为 `200` 的慢速滑动均值窗口，对滤波后的值进行平滑：
-   $$\text{baseline} = \frac{1}{200} \sum_{j=0}^{199} \text{filteredHistory}[j]$$
-3. **自适应触发阈值 (threshold)**：
-   $$\text{threshold} = \text{baseline} - \text{THRESHOLD\_OFFSET}$$
-   默认配置 `THRESHOLD_OFFSET` 为 `5000`。
-
-### 4.2 触发状态检测 (is_detected)
-- **液体接触判断**：当滑动滤波值低于触发阈值时，判定为接触液体：
-  $$\text{is\_detected} = (\text{filteredValue} \le \text{threshold})$$
-
----
-
-## 5. 10 步采样状态机与继电器控制逻辑
-
-每个通道独立运行一个状态机，对应 **10 个状态阶段 (Stage 0 ~ 9)**，完全适配 Android 客户端界面：
-
-| 阶段索引 (Stage) | 界面显示名称 | 继电器状态 (泵) | 时间跨度及触发逻辑 |
+| 字节偏移 | 字段 | 类型 / 字节序 | 编码规则 |
 | :---: | :--- | :---: | :--- |
-| **0** | 空闲 (Idle) | 关 (OFF) | 初始状态，等待检测到液体 (`is_detected = true`) |
-| **1** | 待稳 (Stabilizing) | 关 (OFF) | 信号稳期计时（180 秒）。中断则回退至 Stage 0 |
-| **2** | 取头样 (Sample 1) | 开 (ON) | 第一次采样泵运行时间（默认 10 秒） |
-| **3** | 延时 1 (Delay 1) | 关 (OFF) | 第一次休眠周期（`rest_time`） |
-| **4** | 取中样 (Sample 2) | 开 (ON) | 第二次采样泵运行时间（默认 10 秒） |
-| **5** | 延时 2 (Delay 2) | 关 (OFF) | 第二次休眠周期（`rest_time`） |
-| **6** | 取尾样 (Sample 3) | 开 (ON) | 第三次采样泵运行时间（默认 10 秒） |
-| **7** | 等信号丢 (Delay 3) | 关 (OFF) | 采样序列完成，等待信号丢失。若信号丢失达 180s 触发排空 |
-| **8** | 排空 (Evacuation) | 开 (ON) | 信号消失后的第 4 次抽空泵运行时间（10 秒） |
-| **9** | 结束 (Finished) | 关 (OFF) | 状态终结。待信号完全断开 (`is_detected = false`) 时复位回到 Stage 0 |
+| **0 ~ 1** | Company ID | `uint16_t` LE | `0xFFFF`（`0xFF, 0xFF`） |
+| **2** | Protocol Version | `uint8_t` | `0x02` |
+| **3 ~ 4** | Ch0 实时温度 | `int16_t` BE | `0.01 ℃/LSB`，`0x8000` 表示 `NAN`（离线） |
+| **5 ~ 6** | Ch1 实时温度 | `int16_t` BE | 同上 |
+| **7 ~ 8** | Ch2 实时温度 | `int16_t` BE | 同上 |
+| **9 ~ 11** | Ch0~2 冷却衰减比 | `uint8_t[3]` | `raw / 200.0f`（0.5%/LSB），`0xFF` 表示 `NAN` |
+| **12** | States Byte | `uint8_t` | bit[1:0]=Ch0, bit[3:2]=Ch1, bit[5:4]=Ch2（`0=EMPTY, 1=LIQUID, 2=WAIT, 3=FAULT`）；bit[7:6]=`activeCh` |
+| **13** | Flags Byte | `uint8_t` | bit[2:0]=`heating[0..2]`；bit[5:3]=`probeType[0..2]`（`0=STEEL, 1=CERAMIC`）；bit[6]=`busV5Ok`；bit[7]=`calibrating` |
+| **14** | Bus 5V 电压 | `uint8_t` | `raw / 20.0f`（0.05 V/LSB） |
+| **15** | Sequence Number | `uint8_t` | 递增包序号，用于去重 |
 
-### 5.1 采样间隔时间动态计算
-在转入 `Stage 2` 时，采样休眠的 `rest_time` 基于可用安全时间动态计算：
-- **总可用时间 (available_time)**:
-  $$\text{available\_time} = \text{expected\_duration} \times \text{safety\_factor} - \text{stabilization\_time}$$
-  *其中 `expected_duration` 默认 1.5 ~ 2 小时，`safety_factor` 默认 0.75，`stabilization_time` 默认 180 秒。*
-- **休息间隔时间 (rest_time)**:
-  $$\text{rest\_time} = \frac{\text{available\_time} - \text{pump\_work\_time} \times 3}{2}$$
-  如果计算得到的 `rest_time` 小于 0，则强制设为 0。
+### 3.3 液位判定与 Fail-Safe 超时保护
+- **有水判定**：仅当 `state[i] == 1 (LIQUID)` 时判定为有水（`true`）；`EMPTY` / `WAIT` / `FAULT` 均安全置 `false`。
+- **离线保护**：超过 **15 秒**未收到有效新 BLE 包时触发 `handleBleTimeout()`，将全部通道复位为无水（`WAIT` / `NAN`）。
+- **跨核同步**：BLE 回调（Core 0）与主循环（Core 1）共享数据通过 `portMUX_TYPE` 自旋锁 + 本地快照保护。
 
 ---
 
-## 6. WiFi 与 MQTT 协议设计
+## 4. 10 步采样与排空状态机 (`SamplingController`)
 
-### 6.1 网络连接
-WiFi 连接和 MQTT 重连由单独的周期性非阻塞定时器维护，确保重连过程不阻塞 BLE 数据接收。
+每个通道独立运行 10 步状态机（**Stage 1 ~ 10**），使用毫秒差 `(millis() - stageStartMs) / 1000UL` 免疫 49.7 天回绕：
 
-### 6.2 状态发布主题: `water_brain/system/status` (1/30Hz)
-每隔 30 秒以 JSON 格式上报系统的整体状态（供 Android APP 监控状态条起伏绘制）：
-```json
-{
-  "uptime_seconds": 12345,
-  "ble_connected": true,
-  "channels": [
-    {
-      "id": 1,
-      "active": true,
-      "stage": 2,
-      "pump_on": true,
-      "on_count": 1,
-      "detected": true,
-      "raw": 15400,
-      "filtered": 15380,
-      "baseline": 20450
-    },
-    ...
-  ]
-}
-```
+| Stage | 中文描述 | 继电器(泵) | 流转条件与时间常量 |
+| :---: | :--- | :---: | :--- |
+| **1** | 空闲等待 | OFF | 检测到有水（`detected == true`）→ 进入 Stage 2 |
+| **2** | 待稳准备 | OFF | 持续有水满 `STABILIZATION_TIME_SEC`（180s）→ 进入 Stage 3；期间失水立即退回 Stage 1 |
+| **3** | 正在取头样 | **ON** | 运行满 `pumpWorkTime`（默认 10s）→ 进入 Stage 4 |
+| **4** | 第 1 次延时待命 | OFF | 休眠满 `restTime` → 进入 Stage 5 |
+| **5** | 正在取中样 | **ON** | 运行满 `pumpWorkTime` → 进入 Stage 6 |
+| **6** | 第 2 次延时待命 | OFF | 休眠满 `restTime` → 进入 Stage 7 |
+| **7** | 正在取尾样 | **ON** | 运行满 `pumpWorkTime` → 进入 Stage 8 |
+| **8** | 采样完成等待排空 | OFF | 连续失水满 `SIGNAL_LOST_TIME_SEC`（180s）→ 进入 Stage 9 |
+| **9** | 正在进行管道排空 | **ON** | 必须运行满 `pumpWorkTime`（不可因干管提前打断）→ 进入 Stage 10 |
+| **10** | 采样流程结束 | OFF | 传感器变干（`!detected`）或满 `FINISHED_AUTO_RESET_SEC`（600s）→ 复位回 Stage 1 |
 
-### 6.3 诊断日志发布主题: `water_brain/log/<channel_id>`
-当通道状态切换、泵启停或接收到配置更改时，向相应的通道日志主题发送格式化的文本日志（兼容 3 行 x 7 汉字的终端显示）：
-```
-06月16日 15:47
-通道1:
-检测触发:待稳
-```
+- **采样中途失水保护**：在 Stage 3 ~ 7 期间，若连续失水达到 `WATER_LOST_DEBOUNCE_SEC`（15s），提前跳转至 Stage 9 执行管道排空。
+- **休眠间隔 `restTime` 动态计算**：
+  $$\text{available\_time} = \max(0,\; \text{expectedDuration} \times 0.75 - 180)$$
+  $$\text{restTime} = \max\left(0,\; \frac{\text{available\_time} - \text{pumpWorkTime} \times 3}{2}\right)$$
+  默认三路 `expectedDuration` 分别为 `5400s`（1.5h）、`7200s`（2.0h）、`2400s`（40m）。
+- **相机拍照联动**：任意水泵由关切开（上升沿）时，自动向 `water/photo/take` 发布当前站点名。
 
-### 6.5 配置订阅主题
-- **采样预期时长**：`water_brain/config/duration/<channel_id>` (负载单位：分钟，范围 10.0 ~ 480.0)
-- **水泵开启时间**：`water_brain/config/pump_time/<channel_id>` (负载单位：秒，范围 5.0 ~ 120.0)
+---
+
+## 5. MQTT 通信协议 (`{station}` 为站点名，默认 `home`)
+
+### 5.1 发布主题 (Publish)
+
+1. **系统状态定时上报**：`water/{station}/system/status`（每 30 秒，Retain）
+   ```json
+   {
+     "uptime_seconds": 12345,
+     "ble_connected": true,
+     "bus_v5": 5.05,
+     "bus_v5_ok": true,
+     "sensors": [
+       {
+         "id": 1,
+         "active": true,
+         "stage": 3,
+         "pump_on": true,
+         "on_count": 1,
+         "detected": true,
+         "thermal_state": 1,
+         "heating": false,
+         "temp_c": 24.35,
+         "cool_ratio": 0.412
+       }
+     ]
+   }
+   ```
+2. **阶段变更实时保留状态**：`water/{station}/state`（状态跳转及 MQTT 重连恢复时发布，Retain）
+   ```json
+   {
+     "sensorId": 1,
+     "stage": 3,
+     "remark": "正在取头样",
+     "duration": 90.0,
+     "pumpTime": 10,
+     "uptime": 12345,
+     "stageStartSec": 12340
+   }
+   ```
+3. **控制平面响应 / 上线通告**：`water/{station}/control/response`
+   - 上线：`{"from":"relay","event":"online","status":"ready","name":"home"}`
+   - 重启 ACK：`{"cmd_id":"...","from":"relay","action":"restart","status":"accept","event":"restarting","name":"home"}`
+4. **拍照联动触发**：`water/photo/take`（非 Retain，载荷为 `{station}` 纯文本）
+
+### 5.2 订阅主题 (Subscribe)
+
+| 主题 | 载荷格式 | 说明 |
+| :--- | :--- | :--- |
+| `water/{station}/config/duration/+` | 浮点数（分钟） | 更新指定通道（`1..3`）预期总时长并写入 NVS |
+| `water/{station}/config/pump_time/+` | 浮点数（秒） | 更新指定通道（`1..3`）单次泵动作时长并写入 NVS |
+| `water/{station}/control` | JSON | 统一控制平面：`{"target":"relay"\|"all","action":"restart","cmd_id":"..."}`（开机 15s 冷却期内忽略重启） |
+
+---
+
+## 6. 内置 Web 配网与监控接口
+
+- **热点模式**：固定运行 `WIFI_AP_STA` 双模（含防退回检测），默认热点 `AP_Relay` / `12344321`，HTTP 端口 `80`。
+- **NVS 持久化**：通过 `Preferences` 存储于 `"sensor_map"` 命名空间，使用显式版本号 `NVS_CONFIG_VERSION = 1` 控制出厂初始化，日常重烧固件保留现场配置。
+- **REST API**：
+  - `GET /`：内置单页监控与配置前端（PROGMEM）
+  - `GET /api/data`：实时 WiFi/MQTT 状态、5V 母线电压、三路传感器与三路水泵状态
+  - `GET /api/sysconfig` / `POST /api/sysconfig`：读写 WiFi、站点名与 MQTT 配置（修改后立即热生效，无需重启）
+  - `GET /api/paramconfig` / `POST /api/paramconfig`：读写三路预计流量时间（分钟）与水泵动作时长（秒）
+  - `GET /api/scan`：扫描附近 WiFi 热点并按 RSSI 降序返回前 15 个

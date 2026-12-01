@@ -21,6 +21,8 @@ const int STAGE_LED_PINS[10] = {
 // ============================================================================
 
 // 3路热脉冲传感器输入数据包及有无水状态缓存 (Thermal Pulse v2)
+// 由 BLE 回调 (Core 0) 与主循环 (Core 1) 共享，读写均须通过 s_sensorMux 自旋锁保护
+static portMUX_TYPE s_sensorMux = portMUX_INITIALIZER_UNLOCKED;
 ThermalSensorPacket g_thermal_pkt = {
     { NAN, NAN, NAN },
     { NAN, NAN, NAN },
@@ -53,10 +55,26 @@ int lastStages[3] = {-1, -1, -1};
 
 // 1. 接收到网关热脉冲传感器数据 (仅 state == 1 LIQUID 触发有水，EMPTY/WAIT/FAULT 安全置 false)
 void handleSensorData(const ThermalSensorPacket& pkt) {
+    portENTER_CRITICAL(&s_sensorMux);
     g_thermal_pkt = pkt;
     for (int i = 0; i < 3; i++) {
         g_sensor_states[i] = (pkt.state[i] == 1);
     }
+    portEXIT_CRITICAL(&s_sensorMux);
+}
+
+// 1b. BLE 超时 (>15s 未收到新包)：Fail-Safe 安全复位，防止传感器断电后持续误判有水
+void handleBleTimeout() {
+    portENTER_CRITICAL(&s_sensorMux);
+    for (int i = 0; i < 3; i++) {
+        g_sensor_states[i]         = false;
+        g_thermal_pkt.tempC[i]     = NAN;
+        g_thermal_pkt.coolRatio[i] = NAN;
+        g_thermal_pkt.state[i]     = 2; // WAIT / 离线
+        g_thermal_pkt.heating[i]   = false;
+    }
+    portEXIT_CRITICAL(&s_sensorMux);
+    Serial.println("[MAIN] BLE timeout: reset all sensor states to NO_WATER (Fail-Safe).");
 }
 
 // 2. 接收到 MQTT 配置更改预期总时长
@@ -86,15 +104,15 @@ void handleConfigPumpTime(int sensorId, float pumpTimeSeconds) {
 }
 
 // 4. 定时发布状态数据 (JSON 格式)
-void publishStatus() {
+void publishStatus(const ThermalSensorPacket& pkt) {
     if (millis() - lastStatusPublish >= 30000) {
         lastStatusPublish = millis();
         
         StaticJsonDocument<768> doc;
         doc["uptime_seconds"] = millis() / 1000;
         doc["ble_connected"]  = gateway.isBleConnected();
-        doc["bus_v5"]         = roundf(g_thermal_pkt.busV5 * 100.0f) / 100.0f;
-        doc["bus_v5_ok"]      = g_thermal_pkt.busV5Ok;
+        doc["bus_v5"]         = roundf(pkt.busV5 * 100.0f) / 100.0f;
+        doc["bus_v5_ok"]      = pkt.busV5Ok;
         
         JsonArray sensorsArr = doc.createNestedArray("sensors");
         for (int i = 0; i < 3; i++) {
@@ -106,13 +124,13 @@ void publishStatus() {
             chObj["pump_on"]  = sensors[i].lastPumpState;
             chObj["on_count"] = sensors[i].onCount;
             chObj["detected"] = sensors[i].isDetected;
-            chObj["thermal_state"] = g_thermal_pkt.state[sCh];
-            chObj["heating"]       = g_thermal_pkt.heating[sCh];
-            if (!isnan(g_thermal_pkt.tempC[sCh])) {
-                chObj["temp_c"] = roundf(g_thermal_pkt.tempC[sCh] * 100.0f) / 100.0f;
+            chObj["thermal_state"] = pkt.state[sCh];
+            chObj["heating"]       = pkt.heating[sCh];
+            if (!isnan(pkt.tempC[sCh])) {
+                chObj["temp_c"] = roundf(pkt.tempC[sCh] * 100.0f) / 100.0f;
             }
-            if (!isnan(g_thermal_pkt.coolRatio[sCh])) {
-                chObj["cool_ratio"] = roundf(g_thermal_pkt.coolRatio[sCh] * 1000.0f) / 1000.0f;
+            if (!isnan(pkt.coolRatio[sCh])) {
+                chObj["cool_ratio"] = roundf(pkt.coolRatio[sCh] * 1000.0f) / 1000.0f;
             }
         }
         
@@ -128,7 +146,7 @@ void publishStatus() {
 
 void setup() {
     Serial.begin(115200);
-    Serial.println("Starting water_brain...");
+    Serial.println("Starting water_relay...");
 
     // 初始化 3 路水泵继电器引脚与 3 路传感器状态指示灯引脚
     for (int i = 0; i < 3; i++) {
@@ -146,6 +164,7 @@ void setup() {
 
     // 注册网关事件回调函数
     gateway.onSensorData(handleSensorData);
+    gateway.onBleTimeout(handleBleTimeout);
     gateway.onConfigDuration(handleConfigDuration);
     gateway.onConfigPumpTime(handleConfigPumpTime);
 
@@ -212,15 +231,25 @@ void loop() {
         }
     }
 
+    // 在临界区内原子拷贝当前热脉冲数据包与有无水状态快照，避免与 BLE 回调线程 (Core 0) 数据竞争
+    ThermalSensorPacket pktSnap;
+    bool sensorStatesSnap[3];
+    portENTER_CRITICAL(&s_sensorMux);
+    pktSnap = g_thermal_pkt;
+    for (int i = 0; i < 3; i++) {
+        sensorStatesSnap[i] = g_sensor_states[i];
+    }
+    portEXIT_CRITICAL(&s_sensorMux);
+
     // 映射对应传感数据到继电器状态机，并计算结果
     bool sensorPumps[3] = {false, false, false};
     
     // 传感器 0：对应 SENSOR_MAP_PUMP_0 的传感器输入
-    sensorPumps[0] = sensors[0].update(g_sensor_states[SENSOR_MAP_PUMP_0]);
+    sensorPumps[0] = sensors[0].update(sensorStatesSnap[SENSOR_MAP_PUMP_0]);
     // 传感器 1：对应 SENSOR_MAP_PUMP_1 的传感器输入
-    sensorPumps[1] = sensors[1].update(g_sensor_states[SENSOR_MAP_PUMP_1]);
+    sensorPumps[1] = sensors[1].update(sensorStatesSnap[SENSOR_MAP_PUMP_1]);
     // 传感器 2：对应 SENSOR_MAP_PUMP_2 的传感器输入
-    sensorPumps[2] = sensors[2].update(g_sensor_states[SENSOR_MAP_PUMP_2]);
+    sensorPumps[2] = sensors[2].update(sensorStatesSnap[SENSOR_MAP_PUMP_2]);
 
     // 1. 直接控制 3 路水泵继电器引脚与 3 路传感器指示 LED
     static bool lastPhysicalPumpStates[3] = {false, false, false};
@@ -285,10 +314,10 @@ void loop() {
     static bool lastSensorStatesInLoop[3] = {false, false, false};
     for (int i = 0; i < 3; i++) {
         int sensorCh = SENSOR_MAP[i];
-        if (g_sensor_states[sensorCh] != lastSensorStatesInLoop[sensorCh]) {
-            lastSensorStatesInLoop[sensorCh] = g_sensor_states[sensorCh];
+        if (sensorStatesSnap[sensorCh] != lastSensorStatesInLoop[sensorCh]) {
+            lastSensorStatesInLoop[sensorCh] = sensorStatesSnap[sensorCh];
             Serial.printf("[APP SENSOR] Sensor %d mapped sensor state changed to %s\n", 
-                          i, g_sensor_states[sensorCh] ? "HAS_WATER" : "NO_WATER");
+                          i, sensorStatesSnap[sensorCh] ? "HAS_WATER" : "NO_WATER");
         }
     }
 
@@ -331,25 +360,25 @@ void loop() {
     lastMqttState = currentMqttState;
 
     // 5. 更新 Web 监控缓存数据
-    web_config_update_bus_v5(g_thermal_pkt.busV5, g_thermal_pkt.busV5Ok);
+    web_config_update_bus_v5(pktSnap.busV5, pktSnap.busV5Ok);
     for (int i = 0; i < 3; i++) {
         web_config_update_sensor(
             i,
-            g_thermal_pkt.tempC[i],
-            g_thermal_pkt.coolRatio[i],
-            g_thermal_pkt.state[i],
-            g_thermal_pkt.heating[i],
-            g_thermal_pkt.probeType[i],
-            g_sensor_states[i]
+            pktSnap.tempC[i],
+            pktSnap.coolRatio[i],
+            pktSnap.state[i],
+            pktSnap.heating[i],
+            pktSnap.probeType[i],
+            sensorStatesSnap[i]
         );
     }
     for (int i = 0; i < 3; i++) {
         int sensorCh = SENSOR_MAP[i];
-        web_config_update_relay(i, sensors[i].active, sensors[i].currentStage, sensors[i].lastPumpState, sensors[i].onCount, g_sensor_states[sensorCh]);
+        web_config_update_relay(i, sensors[i].active, sensors[i].currentStage, sensors[i].lastPumpState, sensors[i].onCount, sensorStatesSnap[sensorCh]);
     }
 
     // 6. 定期上报系统状态 JSON (30 秒)
-    publishStatus();
+    publishStatus(pktSnap);
 
     delay(10);
 }

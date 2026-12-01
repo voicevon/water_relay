@@ -712,10 +712,13 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
                     data.networks.forEach(net => {
                         const div = document.createElement('div');
                         div.className = 'wifi-item';
-                        div.innerHTML = `
-                            <span>${net.ssid}</span>
-                            <span class="wifi-signal">${net.rssi} dBm</span>
-                        `;
+                        const ssidSpan = document.createElement('span');
+                        ssidSpan.textContent = net.ssid;
+                        const rssiSpan = document.createElement('span');
+                        rssiSpan.className = 'wifi-signal';
+                        rssiSpan.textContent = `${net.rssi} dBm`;
+                        div.appendChild(ssidSpan);
+                        div.appendChild(rssiSpan);
                         div.onclick = () => {
                             document.getElementById('ssid').value = net.ssid;
                             list.classList.remove('show');
