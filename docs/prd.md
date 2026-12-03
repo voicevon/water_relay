@@ -38,7 +38,7 @@
 | **阶段 10 指示灯 (结束)** | `LED_PIN_STAGE_9` | **5** | 高电平点亮（上电默认 HIGH 的 Strapping 引脚，初始化置 LOW） |
 | **板载网络状态 LED** | `STATUS_LED_PIN` | **2** | WiFi 未连常灭；WiFi 已连/MQTT 未连 2s 周期闪；WiFi+MQTT 已连 1s 周期闪 |
 
-> 注：10 路阶段指示灯为三通道共享显示，优先指示索引最小的活跃通道（通道 1 > 2 > 3），全空闲时显示通道 1 阶段。
+> 注：10 路阶段指示灯为三通道共享显示：单路活跃时常亮该路阶段；多路并发活跃时每 **3 秒** 轮流切换显示下一个活跃通道的阶段；全空闲时显示 Stage 1。
 
 ---
 
@@ -104,7 +104,8 @@
 
 ### 5.1 发布主题 (Publish)
 
-1. **系统状态定时上报**：`water/{station}/system/status`（每 30 秒，Retain）
+1. **全量系统与 3 路状态机快照（单一真理源）**：`water/{station}/system/status`（Retain）
+   - 触发时机：任意通道阶段跳变 / 有无水变化 / 参数更新 / MQTT 重连时立即上报；此外有任意通道活跃时每 **10 秒**、全空闲时每 **30 秒** 定时上报（`PubSubClient` 缓冲 1536 字节）。
    ```json
    {
      "uptime_seconds": 12345,
@@ -116,9 +117,15 @@
          "id": 1,
          "active": true,
          "stage": 3,
+         "remark": "正在取头样",
          "pump_on": true,
          "on_count": 1,
          "detected": true,
+         "expected_dur_sec": 5400,
+         "pump_work_sec": 10,
+         "rest_time_sec": 1920,
+         "stage_start_sec": 12340,
+         "dry_elapsed_sec": 0,
          "thermal_state": 1,
          "heating": false,
          "temp_c": 24.35,
@@ -127,22 +134,10 @@
      ]
    }
    ```
-2. **阶段变更实时保留状态**：`water/{station}/state`（状态跳转及 MQTT 重连恢复时发布，Retain）
-   ```json
-   {
-     "sensorId": 1,
-     "stage": 3,
-     "remark": "正在取头样",
-     "duration": 90.0,
-     "pumpTime": 10,
-     "uptime": 12345,
-     "stageStartSec": 12340
-   }
-   ```
-3. **控制平面响应 / 上线通告**：`water/{station}/control/response`
+2. **控制平面响应 / 上线通告**：`water/{station}/control/response`
    - 上线：`{"from":"relay","event":"online","status":"ready","name":"home"}`
    - 重启 ACK：`{"cmd_id":"...","from":"relay","action":"restart","status":"accept","event":"restarting","name":"home"}`
-4. **拍照联动触发**：`water/photo/take`（非 Retain，载荷为 `{station}` 纯文本）
+3. **拍照联动触发**：`water/photo/take`（非 Retain，载荷为 `{station}` 纯文本）
 
 ### 5.2 订阅主题 (Subscribe)
 

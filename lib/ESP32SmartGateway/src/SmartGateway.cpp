@@ -176,7 +176,7 @@ void SmartGateway::begin(const SmartGatewayConfig& config) {
     _mqttUsername = config.mqttUsername;
     _mqttPassword = config.mqttPassword;
 
-    _mqttClient.setBufferSize(1024);
+    _mqttClient.setBufferSize(1536);
     _mqttClient.setCallback(mqttCallback);
 
     // 保持 AP_STA 模式，确保 Web 配置后台热点稳定可用
@@ -359,24 +359,6 @@ bool SmartGateway::publishStatus(const char* jsonPayload) {
     if (!lock.locked() || !_mqttClient.connected()) return false;
     String topic = "water/" + _stationName + "/system/status";
     return _mqttClient.publish(topic.c_str(), (const uint8_t*)jsonPayload, strlen(jsonPayload), true);
-}
-
-bool SmartGateway::publishSensorState(int sensorId, int stage, const char* remark, float duration, int pumpTime, uint32_t uptime, uint32_t stageStartSec) {
-    if (_mqttConnecting) return false;
-    MqttLock lock(_mqttMutex);
-    if (!lock.locked() || !_mqttClient.connected()) return false;
-    String topic = "water/" + _stationName + "/state";
-    StaticJsonDocument<256> doc;
-    doc["sensorId"] = sensorId;
-    doc["stage"] = stage;
-    doc["remark"] = remark;
-    doc["duration"] = duration;
-    doc["pumpTime"] = pumpTime;
-    doc["uptime"] = uptime;
-    doc["stageStartSec"] = stageStartSec;
-    String jsonPayload;
-    serializeJson(doc, jsonPayload);
-    return _mqttClient.publish(topic.c_str(), (const uint8_t*)jsonPayload.c_str(), jsonPayload.length(), true);
 }
 
 bool SmartGateway::publishPhotoTake(const char* targetStation) {

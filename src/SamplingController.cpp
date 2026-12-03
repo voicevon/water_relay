@@ -132,3 +132,8 @@ void SamplingController::calculateStages() {
     
     restTime = (uint32_t)rTime;
 }
+
+uint32_t SamplingController::getDryElapsedSec(uint32_t nowMs) const {
+    if (!isDryTracking) return 0;
+    return (nowMs - dryStartMs) / 1000UL;
+}

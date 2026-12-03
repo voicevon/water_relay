@@ -47,6 +47,9 @@ public:
      */
     bool update(bool detected);
 
+    uint32_t getRestTime() const { return restTime; }
+    uint32_t getDryElapsedSec(uint32_t nowMs) const;
+
 private:
     uint32_t restTime;       // 计算出的休眠时长
     uint32_t stageStartMs;   // 当前阶段起始时间戳（毫秒，用于免疫 32 位 millis() 回绕）

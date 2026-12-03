@@ -82,4 +82,11 @@
 // MQTT 非阻塞重连最小间隔（毫秒）
 #define MQTT_RECONNECT_INTERVAL_MS  5000UL
 
+// 系统状态 MQTT 动态心跳间隔（毫秒）：任意通道活跃 10s，全空闲 30s
+#define STATUS_PUBLISH_ACTIVE_MS    10000UL
+#define STATUS_PUBLISH_IDLE_MS      30000UL
+
+// 多通道并发时，板载 10 步阶段指示灯轮流切换周期（毫秒）
+#define STAGE_LED_ROTATE_MS         3000UL
+
 #endif // CONFIG_H

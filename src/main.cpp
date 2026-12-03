@@ -43,11 +43,26 @@ SamplingController sensors[3] = {
     SamplingController(3, RELAY_PIN_CH2, LED_PIN_CH2, DEFAULT_EXPECTED_DUR_CH2)
 };
 
+// 流程状态中文描述模板（Stage 1 ~ 10）
+static const char* STAGE_REMARKS[10] = {
+    "空闲等待",
+    "待稳准备",
+    "正在取头样",
+    "第1次延时待命 (waiting_2)",
+    "正在取中样",
+    "第2次延时待命 (waiting_3)",
+    "正在取尾样",
+    "采样完成等待排空 (waiting_4)",
+    "正在进行管道排空",
+    "采样流程结束"
+};
+
 // 智能网关实例
 SmartGateway gateway(SensorSource::BLE);
 
 uint32_t lastStatusPublish = 0;
 int lastStages[3] = {-1, -1, -1};
+volatile bool g_forceStatusPublish = false;
 
 // ============================================================================
 //  网关事件回调处理
@@ -84,6 +99,7 @@ void handleConfigDuration(int sensorId, float durationMinutes) {
             uint32_t newDur = (uint32_t)(durationMinutes * 60.0f);
             sensors[i].updateParameters(newDur, sensors[i].pumpWorkTime);
             nvs_set_expected_dur(i, newDur);
+            g_forceStatusPublish = true;
             Serial.printf("[CONFIG] Sensor %d duration updated to %d sec via MQTT and saved to NVS.\n", sensorId, newDur);
             break;
         }
@@ -97,46 +113,62 @@ void handleConfigPumpTime(int sensorId, float pumpTimeSeconds) {
             uint32_t newPump = (uint32_t)pumpTimeSeconds;
             sensors[i].updateParameters(sensors[i].expectedDuration, newPump);
             nvs_set_pump_work_sec(i, newPump);
+            g_forceStatusPublish = true;
             Serial.printf("[CONFIG] Sensor %d pump work time updated to %d sec via MQTT and saved to NVS.\n", sensorId, newPump);
             break;
         }
     }
 }
 
-// 4. 定时发布状态数据 (JSON 格式)
-void publishStatus(const ThermalSensorPacket& pkt) {
-    if (millis() - lastStatusPublish >= 30000) {
-        lastStatusPublish = millis();
-        
-        StaticJsonDocument<768> doc;
-        doc["uptime_seconds"] = millis() / 1000;
-        doc["ble_connected"]  = gateway.isBleConnected();
-        doc["bus_v5"]         = roundf(pkt.busV5 * 100.0f) / 100.0f;
-        doc["bus_v5_ok"]      = pkt.busV5Ok;
-        
-        JsonArray sensorsArr = doc.createNestedArray("sensors");
-        for (int i = 0; i < 3; i++) {
-            int sCh = SENSOR_MAP[i];
-            JsonObject chObj = sensorsArr.createNestedObject();
-            chObj["id"]       = sensors[i].id;
-            chObj["active"]   = sensors[i].active;
-            chObj["stage"]    = sensors[i].currentStage;
-            chObj["pump_on"]  = sensors[i].lastPumpState;
-            chObj["on_count"] = sensors[i].onCount;
-            chObj["detected"] = sensors[i].isDetected;
-            chObj["thermal_state"] = pkt.state[sCh];
-            chObj["heating"]       = pkt.heating[sCh];
-            if (!isnan(pkt.tempC[sCh])) {
-                chObj["temp_c"] = roundf(pkt.tempC[sCh] * 100.0f) / 100.0f;
-            }
-            if (!isnan(pkt.coolRatio[sCh])) {
-                chObj["cool_ratio"] = roundf(pkt.coolRatio[sCh] * 1000.0f) / 1000.0f;
-            }
+// 4. 发布全量系统与 3 路独立状态机快照 (water/{station}/system/status, Retain)
+// 跳变/重连/配置变更时立即发布；否则活跃期 10s、全空闲期 30s 定时发布
+void publishSystemStatus(const ThermalSensorPacket& pkt, uint32_t nowMs, bool force) {
+    bool anyActive = sensors[0].active || sensors[1].active || sensors[2].active;
+    uint32_t intervalMs = anyActive ? STATUS_PUBLISH_ACTIVE_MS : STATUS_PUBLISH_IDLE_MS;
+
+    if (!force && (uint32_t)(nowMs - lastStatusPublish) < intervalMs) {
+        return;
+    }
+
+    StaticJsonDocument<1536> doc;
+    doc["uptime_seconds"] = nowMs / 1000UL;
+    doc["ble_connected"]  = gateway.isBleConnected();
+    doc["bus_v5"]         = roundf(pkt.busV5 * 100.0f) / 100.0f;
+    doc["bus_v5_ok"]      = pkt.busV5Ok;
+
+    JsonArray sensorsArr = doc.createNestedArray("sensors");
+    for (int i = 0; i < 3; i++) {
+        int sCh = SENSOR_MAP[i];
+        int stg = sensors[i].currentStage;
+        const char* remark = (stg >= 1 && stg <= 10) ? STAGE_REMARKS[stg - 1] : "未知状态";
+
+        JsonObject chObj = sensorsArr.createNestedObject();
+        chObj["id"]               = sensors[i].id;
+        chObj["active"]           = sensors[i].active;
+        chObj["stage"]            = stg;
+        chObj["remark"]           = remark;
+        chObj["pump_on"]          = sensors[i].lastPumpState;
+        chObj["on_count"]         = sensors[i].onCount;
+        chObj["detected"]         = sensors[i].isDetected;
+        chObj["expected_dur_sec"] = sensors[i].expectedDuration;
+        chObj["pump_work_sec"]    = sensors[i].pumpWorkTime;
+        chObj["rest_time_sec"]    = sensors[i].getRestTime();
+        chObj["stage_start_sec"]  = sensors[i].stageStartTime;
+        chObj["dry_elapsed_sec"]  = sensors[i].getDryElapsedSec(nowMs);
+        chObj["thermal_state"]    = pkt.state[sCh];
+        chObj["heating"]          = pkt.heating[sCh];
+        if (!isnan(pkt.tempC[sCh])) {
+            chObj["temp_c"] = roundf(pkt.tempC[sCh] * 100.0f) / 100.0f;
         }
-        
-        String jsonPayload;
-        serializeJson(doc, jsonPayload);
-        gateway.publishStatus(jsonPayload.c_str());
+        if (!isnan(pkt.coolRatio[sCh])) {
+            chObj["cool_ratio"] = roundf(pkt.coolRatio[sCh] * 1000.0f) / 1000.0f;
+        }
+    }
+
+    String jsonPayload;
+    serializeJson(doc, jsonPayload);
+    if (gateway.publishStatus(jsonPayload.c_str())) {
+        lastStatusPublish = nowMs;
     }
 }
 
@@ -266,47 +298,53 @@ void loop() {
         digitalWrite(sensors[i].ledPin, sensors[i].isDetected ? HIGH : LOW);
     }
 
-    // 2. 确定当前正在运行采样的传感器的 Stage
+    // 2. 确定当前 10 步物理指示灯应显示的阶段（单路活跃常亮，多路活跃每 3 秒轮流切换）
+    int activeIndices[3];
+    int activeCount = 0;
+    for (int i = 0; i < 3; i++) {
+        if (sensors[i].active) {
+            activeIndices[activeCount++] = i;
+        }
+    }
+
+    static int ledRotateCursor = 0;
+    static uint32_t lastLedRotateMs = 0;
     int activeStage = 1;
-    if (sensors[0].active) activeStage = sensors[0].currentStage;
-    else if (sensors[1].active) activeStage = sensors[1].currentStage;
-    else if (sensors[2].active) activeStage = sensors[2].currentStage;
-    else activeStage = sensors[0].currentStage; // 缺省空闲阶段
+    if (activeCount == 0) {
+        ledRotateCursor = 0;
+        lastLedRotateMs = now;
+        activeStage = 1;
+    } else if (activeCount == 1) {
+        ledRotateCursor = 0;
+        lastLedRotateMs = now;
+        activeStage = sensors[activeIndices[0]].currentStage;
+    } else {
+        if ((uint32_t)(now - lastLedRotateMs) >= STAGE_LED_ROTATE_MS) {
+            lastLedRotateMs = now;
+            ledRotateCursor = (ledRotateCursor + 1) % activeCount;
+        }
+        if (ledRotateCursor >= activeCount) {
+            ledRotateCursor = 0;
+        }
+        activeStage = sensors[activeIndices[ledRotateCursor]].currentStage;
+    }
 
     // 3. 更新 10 步状态机指示灯，仅点亮当前 Stage 对应的指示灯，熄灭其他 9 个
     for (int stage = 1; stage <= 10; stage++) {
         digitalWrite(STAGE_LED_PINS[stage - 1], (stage == activeStage) ? HIGH : LOW);
     }
 
-    // 定义流程状态中文描述模板
-    static const char* STAGE_REMARKS[10] = {
-        "空闲等待",
-        "待稳准备",
-        "正在取头样",
-        "第1次延时待命 (waiting_2)",
-        "正在取中样",
-        "第2次延时待命 (waiting_3)",
-        "正在取尾样",
-        "采样完成等待排空 (waiting_4)",
-        "正在进行管道排空",
-        "采样流程结束"
-    };
+    // 4. 检测状态跳转、有无水变化、配置更新或 MQTT 重连，立即推送全量状态快照
+    bool shouldPublishNow = false;
+    if (g_forceStatusPublish) {
+        g_forceStatusPublish = false;
+        shouldPublishNow = true;
+    }
 
-    // 4. 检测状态跳转并发送 MQTT 实时保留状态
     for (int i = 0; i < 3; i++) {
         if (sensors[i].currentStage != lastStages[i]) {
             lastStages[i] = sensors[i].currentStage;
-            int stg = sensors[i].currentStage;
-            const char* remark = (stg >= 1 && stg <= 10) ? STAGE_REMARKS[stg - 1] : "未知状态";
-            gateway.publishSensorState(
-                sensors[i].id, 
-                stg, 
-                remark, 
-                sensors[i].expectedDuration / 60.0f, 
-                sensors[i].pumpWorkTime, 
-                now / 1000, 
-                sensors[i].stageStartTime
-            );
+            shouldPublishNow = true;
         }
     }
 
@@ -316,46 +354,18 @@ void loop() {
         int sensorCh = SENSOR_MAP[i];
         if (sensorStatesSnap[sensorCh] != lastSensorStatesInLoop[sensorCh]) {
             lastSensorStatesInLoop[sensorCh] = sensorStatesSnap[sensorCh];
+            shouldPublishNow = true;
             Serial.printf("[APP SENSOR] Sensor %d mapped sensor state changed to %s\n", 
                           i, sensorStatesSnap[sensorCh] ? "HAS_WATER" : "NO_WATER");
         }
     }
 
-    // 4c. 检测 MQTT 网络重新连接，主动同步当前活跃状态以刷新 Broker 的保留消息
+    // 4c. 检测 MQTT 网络重新连接，主动同步全量 3 路状态刷新 Broker 的 Retained 消息
     static NetworkState lastMqttState = STATE_DISCONNECTED;
     NetworkState currentMqttState = gateway.getNetworkState();
     if (currentMqttState == STATE_MQTT_CONNECTED && lastMqttState != STATE_MQTT_CONNECTED) {
-        Serial.println("[MQTT RECONNECT] Restoring active sensors' Retain states...");
-        bool anyActive = false;
-        for (int i = 0; i < 3; i++) {
-            if (sensors[i].active) {
-                anyActive = true;
-                int stg = sensors[i].currentStage;
-                const char* remark = (stg >= 1 && stg <= 10) ? STAGE_REMARKS[stg - 1] : "未知状态";
-                gateway.publishSensorState(
-                    sensors[i].id, 
-                    stg, 
-                    remark, 
-                    sensors[i].expectedDuration / 60.0f, 
-                    sensors[i].pumpWorkTime, 
-                    now / 1000, 
-                    sensors[i].stageStartTime
-                );
-            }
-        }
-        if (!anyActive) {
-            int stg = sensors[0].currentStage;
-            const char* remark = (stg >= 1 && stg <= 10) ? STAGE_REMARKS[stg - 1] : "未知状态";
-            gateway.publishSensorState(
-                sensors[0].id, 
-                stg, 
-                remark, 
-                sensors[0].expectedDuration / 60.0f, 
-                sensors[0].pumpWorkTime, 
-                now / 1000, 
-                sensors[0].stageStartTime
-            );
-        }
+        Serial.println("[MQTT RECONNECT] Restoring all 3 channels' Retained system/status...");
+        shouldPublishNow = true;
     }
     lastMqttState = currentMqttState;
 
@@ -377,8 +387,8 @@ void loop() {
         web_config_update_relay(i, sensors[i].active, sensors[i].currentStage, sensors[i].lastPumpState, sensors[i].onCount, sensorStatesSnap[sensorCh]);
     }
 
-    // 6. 定期上报系统状态 JSON (30 秒)
-    publishStatus(pktSnap);
+    // 6. 单一真理源上报全量系统与 3 路状态机 JSON（跳变立即发 + 活跃 10s / 空闲 30s 心跳）
+    publishSystemStatus(pktSnap, now, shouldPublishNow);
 
     delay(10);
 }
