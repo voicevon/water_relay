@@ -308,7 +308,7 @@ void loop() {
             lastAutoPumpStates[i] = autoPumpState;
             if (autoPumpState) {
                 Serial.printf("[MAIN] Pump %d started, publishing photo take trigger.\n", i);
-                gateway.publishPhotoTake(gateway.getStationName());
+                gateway.publishPhotoTake(gateway.getStationName(), sensors[i].id);
             }
         }
         manualTestActive[i] = web_config_poll_manual_test(i, now, &manualTestRemainSec[i]);

@@ -84,7 +84,7 @@ public:
 
     // 上报数据与状态接口
     bool publishStatus(const char* jsonPayload);
-    bool publishPhotoTake(const char* targetStation);
+    bool publishPhotoTake(const char* targetStation, int channel = 0);
 
     // 获取当前站点名称
     const char* getStationName() const { return _stationName.c_str(); }

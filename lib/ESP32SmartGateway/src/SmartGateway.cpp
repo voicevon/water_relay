@@ -352,13 +352,18 @@ bool SmartGateway::publishStatus(const char* jsonPayload) {
     return _mqttClient.publish(topic.c_str(), (const uint8_t*)jsonPayload, strlen(jsonPayload), true);
 }
 
-bool SmartGateway::publishPhotoTake(const char* targetStation) {
+bool SmartGateway::publishPhotoTake(const char* targetStation, int channel) {
     if (_mqttConnecting || !targetStation || targetStation[0] == '\0') return false;
     MqttLock lock(_mqttMutex);
     if (!lock.locked() || !_mqttClient.connected()) return false;
-    char payload[128];
-    int n = snprintf(payload, sizeof(payload),
-                     "{\"site_name\":\"%s\",\"action\":\"capture\"}", targetStation);
+    char payload[160];
+    int n = (channel > 0)
+        ? snprintf(payload, sizeof(payload),
+                   "{\"site_name\":\"%s\",\"action\":\"capture\",\"source\":\"relay\",\"channel\":%d}",
+                   targetStation, channel)
+        : snprintf(payload, sizeof(payload),
+                   "{\"site_name\":\"%s\",\"action\":\"capture\",\"source\":\"relay\"}",
+                   targetStation);
     if (n <= 0 || n >= (int)sizeof(payload)) return false;
     return _mqttClient.publish("water/photo/take", (const uint8_t*)payload, (unsigned int)n, false);
 }
