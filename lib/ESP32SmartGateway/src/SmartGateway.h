@@ -13,16 +13,9 @@
 // 网络状态枚举（保持与主程序及 Web 端完全兼容）
 enum NetworkState {
     STATE_DISCONNECTED,      // 完全断开
-    STATE_WIFI_CONNECTING,   // WiFi 正在尝试连接
     STATE_WIFI_CONNECTED,    // WiFi 已连接成功，MQTT 未连接
     STATE_MQTT_CONNECTING,   // WiFi 已连接，MQTT 正在尝试连接
     STATE_MQTT_CONNECTED     // WiFi 与 MQTT 均已成功连接
-};
-
-// 传感器数据源类型
-enum class SensorSource {
-    BLE,
-    MQTT
 };
 
 // 智能网关配置结构体
@@ -41,8 +34,7 @@ struct SmartGatewayConfig {
     uint16_t bleCompanyIdVal = 0xFFFF;
     uint32_t bleScanDurationS = 5;
 
-    // MQTT 协议参数
-    String mqttSensorDataSub = "water/sensor/status";
+    // MQTT 重连周期
     uint32_t mqttReconnectIntervalMs = 5000;
 };
 
@@ -67,7 +59,7 @@ public:
     typedef void (*ConfigDurationCallback)(int sensorId, float durationMinutes);
     typedef void (*ConfigPumpTimeCallback)(int sensorId, float pumpTimeSeconds);
 
-    SmartGateway(SensorSource source = SensorSource::BLE);
+    SmartGateway();
     ~SmartGateway();
 
     // 初始化网关（WiFi, MQTT, BLE）
@@ -103,13 +95,9 @@ public:
     // 查询网络状态
     NetworkState getNetworkState();
 
-    // 更新扫描状态
-    void setScanning(bool val) { _isScanning.store(val); }
-
 private:
     static SmartGateway* _instance;
-    SensorSource _sensorSource;
-    
+
     SensorDataCallback _sensorCb = nullptr;
     BleTimeoutCallback _bleTimeoutCb = nullptr;
     ConfigDurationCallback _durationCb = nullptr;
@@ -129,7 +117,6 @@ private:
     String _mqttPassword;
 
     String _stationName;
-    String _mqttSensorDataSub;
     String _targetBleName;
     uint16_t _bleCompanyIdVal = 0xFFFF;
     uint32_t _bleScanDurationS = 5;
@@ -141,7 +128,7 @@ private:
     unsigned long _lastMqttReconnectAttempt = 0;
     unsigned long _lastWifiReconnectAttempt = 0;
 
-    int _lastSeqNum = -1;
+    std::atomic<int> _lastSeqNum{-1};
     std::atomic<bool> _bleConnected{false};
     std::atomic<bool> _isScanning{false};
     std::atomic<uint32_t> _lastBlePacketTime{0};

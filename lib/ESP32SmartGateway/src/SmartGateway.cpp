@@ -74,7 +74,7 @@ void smartGatewayMqttTask(void* pvParameters) {
             Serial.println("[Gateway MQTT Task] Attempting connection to Broker...");
 
             bool success;
-            if (gw->_mqttUsername.length() > 0 && gw->_mqttPassword.length() > 0) {
+            if (gw->_mqttUsername.length() > 0) {
                 success = gw->_mqttClient.connect(clientId.c_str(), gw->_mqttUsername.c_str(), gw->_mqttPassword.c_str());
             } else {
                 success = gw->_mqttClient.connect(clientId.c_str());
@@ -101,11 +101,6 @@ void smartGatewayMqttTask(void* pvParameters) {
                          "{\"from\":\"relay\",\"event\":\"online\",\"status\":\"ready\",\"name\":\"%s\"}",
                          gw->_stationName.c_str());
                 gw->_mqttClient.publish(respTopic.c_str(), bootMsg);
-
-                if (gw->_sensorSource == SensorSource::MQTT) {
-                    gw->_mqttClient.subscribe(gw->_mqttSensorDataSub.c_str());
-                    Serial.printf("[Gateway MQTT Task] Subscribed to %s\n", gw->_mqttSensorDataSub.c_str());
-                }
             } else {
                 Serial.printf("[Gateway MQTT Task] Connection failed, state = %d\n", gw->_mqttClient.state());
                 // 连接失败，主动将 IP 清零，下次重连强制重新解析 DNS
@@ -128,11 +123,11 @@ void SmartGateway::scanCompleteCB(BLEScanResults results) {
     }
 }
 
-SmartGateway::SmartGateway(SensorSource source) 
-    : _sensorSource(source), _mqttClient(_espClient) {
+SmartGateway::SmartGateway()
+    : _mqttClient(_espClient) {
     _instance = this;
     _mqttMutex = xSemaphoreCreateMutex();
-    _lastSeqNum = -1;
+    _lastSeqNum.store(-1);
     _bleConnected.store(false);
     _isScanning.store(false);
     _lastBlePacketTime.store(0);
@@ -163,7 +158,6 @@ IPAddress SmartGateway::resolveBrokerIp() {
 
 void SmartGateway::begin(const SmartGatewayConfig& config) {
     _stationName = config.stationName;
-    _mqttSensorDataSub = config.mqttSensorDataSub;
     _targetBleName = config.targetBleName;
     _bleCompanyIdVal = config.bleCompanyIdVal;
     _bleScanDurationS = config.bleScanDurationS;
@@ -213,9 +207,7 @@ void SmartGateway::begin(const SmartGatewayConfig& config) {
         _mqttClient.setServer(_mqttBroker.c_str(), _mqttPort);
     }
 
-    if (_sensorSource == SensorSource::BLE) {
-        setupBLE();
-    }
+    setupBLE();
 }
 
 void SmartGateway::updateWifiCredentials(const String& ssid, const String& pass) {
@@ -314,24 +306,23 @@ void SmartGateway::loop() {
     }
 
     // 3. BLE 扫描处理（纯被动监听 + 跨核时间戳防下溢 + start 失败自恢复）
-    if (_sensorSource == SensorSource::BLE) {
-        if (_pBLEScan && !_isScanning.load()) {
-            _isScanning.store(true);
-            if (!_pBLEScan->start(_bleScanDurationS, scanCompleteCB, false)) {
-                _isScanning.store(false);
-                Serial.println("[BLE DEBUG] Failed to start BLE scan, will retry.");
-            }
+    if (_pBLEScan && !_isScanning.load()) {
+        _isScanning.store(true);
+        if (!_pBLEScan->start(_bleScanDurationS, scanCompleteCB, false)) {
+            _isScanning.store(false);
+            Serial.println("[BLE DEBUG] Failed to start BLE scan, will retry.");
         }
+    }
 
-        if (_bleConnected.load()) {
-            uint32_t bleNow = millis();
-            uint32_t lastPkt = _lastBlePacketTime.load();
-            if ((int32_t)(bleNow - lastPkt) > 15000) {
-                _bleConnected.store(false);
-                Serial.println("[BLE DEBUG] BLE connection timeout, set status to disconnected.");
-                if (_bleTimeoutCb) {
-                    _bleTimeoutCb();
-                }
+    if (_bleConnected.load()) {
+        uint32_t bleNow = millis();
+        uint32_t lastPkt = _lastBlePacketTime.load();
+        if ((int32_t)(bleNow - lastPkt) > 15000) {
+            _bleConnected.store(false);
+            _lastSeqNum.store(-1);
+            Serial.println("[BLE DEBUG] BLE connection timeout, set status to disconnected.");
+            if (_bleTimeoutCb) {
+                _bleTimeoutCb();
             }
         }
     }
@@ -362,11 +353,14 @@ bool SmartGateway::publishStatus(const char* jsonPayload) {
 }
 
 bool SmartGateway::publishPhotoTake(const char* targetStation) {
-    if (_mqttConnecting) return false;
+    if (_mqttConnecting || !targetStation || targetStation[0] == '\0') return false;
     MqttLock lock(_mqttMutex);
     if (!lock.locked() || !_mqttClient.connected()) return false;
-    String topic = "water/photo/take";
-    return _mqttClient.publish(topic.c_str(), (const uint8_t*)targetStation, strlen(targetStation), false);
+    char payload[128];
+    int n = snprintf(payload, sizeof(payload),
+                     "{\"site_name\":\"%s\",\"action\":\"capture\"}", targetStation);
+    if (n <= 0 || n >= (int)sizeof(payload)) return false;
+    return _mqttClient.publish("water/photo/take", (const uint8_t*)payload, (unsigned int)n, false);
 }
 
 bool SmartGateway::isBleConnected() const {
@@ -434,45 +428,6 @@ void SmartGateway::handleMqttMessage(char* topic, byte* payload, unsigned int le
         return;
     }
 
-    if (_sensorSource == SensorSource::MQTT && topicStr == _mqttSensorDataSub) {
-        StaticJsonDocument<1024> doc;
-        DeserializationError error = deserializeJson(doc, payload, length);
-        if (!error) {
-            const char* name = doc["name"] | "";
-            int ver = doc["ver"] | 0;
-            if (ver == 2 && strcmp(name, stationName.c_str()) == 0) {
-                ThermalSensorPacket pkt = {};
-                pkt.busV5       = doc["bus_v5"] | 0.0f;
-                pkt.busV5Ok     = doc["bus_v5_ok"] | true;
-                pkt.activeCh    = doc["active_ch"] | 0;
-                pkt.calibrating = doc["calibrating"] | false;
-                JsonArray arr = doc["channels"].as<JsonArray>();
-                for (int i = 0; i < 3; i++) {
-                    pkt.tempC[i]     = NAN;
-                    pkt.coolRatio[i] = NAN;
-                    pkt.state[i]     = 2;
-                    pkt.heating[i]   = false;
-                    pkt.probeType[i] = 0;
-                    if (!arr.isNull() && i < (int)arr.size()) {
-                        JsonObject ch = arr[i];
-                        if (!ch["t_now"].isNull())      pkt.tempC[i]     = ch["t_now"].as<float>();
-                        if (!ch["cool_ratio"].isNull()) pkt.coolRatio[i] = ch["cool_ratio"].as<float>();
-                        pkt.state[i]     = ch["state"] | 2;
-                        pkt.heating[i]   = ch["heating"] | false;
-                        pkt.probeType[i] = ch["probe_type"] | 0;
-                    }
-                }
-                if (_sensorCb) {
-                    _sensorCb(pkt);
-                }
-            }
-        } else {
-            Serial.print(F("[GATEWAY MQTT] Failed to parse thermal v2 JSON: "));
-            Serial.println(error.f_str());
-        }
-        return;
-    }
-
     String valStr;
     for (unsigned int i = 0; i < length; i++) {
         valStr += (char)payload[i];
@@ -524,8 +479,8 @@ void SmartGateway::AdvertisedDeviceCallbacks::onResult(BLEAdvertisedDevice adver
                 uint8_t ver  = (uint8_t)data[2];
                 if (cId == _instance->_bleCompanyIdVal && ver == 0x02) {
                     uint8_t seqNum = (uint8_t)data[15];
-                    if ((int)seqNum != _instance->_lastSeqNum) {
-                        _instance->_lastSeqNum = (int)seqNum;
+                    if ((int)seqNum != _instance->_lastSeqNum.load()) {
+                        _instance->_lastSeqNum.store((int)seqNum);
                         _instance->_lastBlePacketTime.store(millis());
                         _instance->_bleConnected.store(true);
 

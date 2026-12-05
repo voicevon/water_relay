@@ -58,7 +58,7 @@ static const char* STAGE_REMARKS[10] = {
 };
 
 // 智能网关实例
-SmartGateway gateway(SensorSource::BLE);
+SmartGateway gateway;
 
 uint32_t lastStatusPublish = 0;
 int lastStages[3] = {-1, -1, -1};
@@ -88,19 +88,28 @@ void handleBleTimeout() {
         g_thermal_pkt.state[i]     = 2; // WAIT / 离线
         g_thermal_pkt.heating[i]   = false;
     }
+    g_thermal_pkt.busV5     = 0.0f;
+    g_thermal_pkt.busV5Ok   = false;
+    g_thermal_pkt.calibrating = false;
     portEXIT_CRITICAL(&s_sensorMux);
+    g_forceStatusPublish = true;
     Serial.println("[MAIN] BLE timeout: reset all sensor states to NO_WATER (Fail-Safe).");
 }
 
 // 2. 接收到 MQTT 配置更改预期总时长
 void handleConfigDuration(int sensorId, float durationMinutes) {
+    if (!isfinite(durationMinutes) || durationMinutes <= 0.0f || durationMinutes > 10080.0f) {
+        Serial.printf("[CONFIG WARN] Invalid duration %.2f min for Sensor %d ignored.\n", durationMinutes, sensorId);
+        return;
+    }
     for (int i = 0; i < 3; i++) {
         if (sensors[i].id == sensorId) {
             uint32_t newDur = (uint32_t)(durationMinutes * 60.0f);
+            if (newDur < 1) newDur = 1;
             sensors[i].updateParameters(newDur, sensors[i].pumpWorkTime);
             nvs_set_expected_dur(i, newDur);
             g_forceStatusPublish = true;
-            Serial.printf("[CONFIG] Sensor %d duration updated to %d sec via MQTT and saved to NVS.\n", sensorId, newDur);
+            Serial.printf("[CONFIG] Sensor %d duration updated to %u sec via MQTT and saved to NVS.\n", sensorId, newDur);
             break;
         }
     }
@@ -108,13 +117,18 @@ void handleConfigDuration(int sensorId, float durationMinutes) {
 
 // 3. 接收到 MQTT 配置更改单次泵开启时长
 void handleConfigPumpTime(int sensorId, float pumpTimeSeconds) {
+    if (!isfinite(pumpTimeSeconds) || pumpTimeSeconds <= 0.0f || pumpTimeSeconds > 86400.0f) {
+        Serial.printf("[CONFIG WARN] Invalid pump time %.2f sec for Sensor %d ignored.\n", pumpTimeSeconds, sensorId);
+        return;
+    }
     for (int i = 0; i < 3; i++) {
         if (sensors[i].id == sensorId) {
             uint32_t newPump = (uint32_t)pumpTimeSeconds;
+            if (newPump < 1) newPump = 1;
             sensors[i].updateParameters(sensors[i].expectedDuration, newPump);
             nvs_set_pump_work_sec(i, newPump);
             g_forceStatusPublish = true;
-            Serial.printf("[CONFIG] Sensor %d pump work time updated to %d sec via MQTT and saved to NVS.\n", sensorId, newPump);
+            Serial.printf("[CONFIG] Sensor %d pump work time updated to %u sec via MQTT and saved to NVS.\n", sensorId, newPump);
             break;
         }
     }
@@ -182,10 +196,10 @@ void setup() {
 
     // 初始化 3 路水泵继电器引脚与 3 路传感器状态指示灯引脚
     for (int i = 0; i < 3; i++) {
+        digitalWrite(sensors[i].relayPin, RELAY_OFF); // 先锁存安全关闭电平再设为输出，消除上电毛刺
         pinMode(sensors[i].relayPin, OUTPUT);
-        digitalWrite(sensors[i].relayPin, RELAY_OFF); // 默认关闭水泵
+        digitalWrite(sensors[i].ledPin, LOW);         // 默认关闭传感器指示灯
         pinMode(sensors[i].ledPin, OUTPUT);
-        digitalWrite(sensors[i].ledPin, LOW);   // 默认关闭传感器指示灯
     }
 
     // 初始化 10 步状态机阶段指示灯引脚
@@ -227,7 +241,6 @@ void setup() {
     config.targetBleName = TARGET_BLE_NAME;
     config.bleCompanyIdVal = BLE_COMPANY_ID_VAL;
     config.bleScanDurationS = BLE_SCAN_DURATION_S;
-    config.mqttSensorDataSub = MQTT_SENSOR_DATA_SUB;
     config.mqttReconnectIntervalMs = MQTT_RECONNECT_INTERVAL_MS;
 
     gateway.begin(config);
@@ -284,17 +297,23 @@ void loop() {
     sensorPumps[2] = sensors[2].update(sensorStatesSnap[SENSOR_MAP_PUMP_2]);
 
     // 1. 直接控制 3 路水泵继电器引脚与 3 路传感器指示 LED
-    static bool lastPhysicalPumpStates[3] = {false, false, false};
+    //    手动测试仅覆盖本地继电器输出与网页实时状态，不触发拍照、不计入 onCount、不上报 MQTT
+    bool manualTestActive[3] = {false, false, false};
+    uint32_t manualTestRemainSec[3] = {0, 0, 0};
+    bool physicalPumpStates[3] = {false, false, false};
+    static bool lastAutoPumpStates[3] = {false, false, false};
     for (int i = 0; i < 3; i++) {
-        bool currentPumpState = sensorPumps[i];
-        if (currentPumpState != lastPhysicalPumpStates[i]) {
-            lastPhysicalPumpStates[i] = currentPumpState;
-            if (currentPumpState) {
+        bool autoPumpState = sensorPumps[i];
+        if (autoPumpState != lastAutoPumpStates[i]) {
+            lastAutoPumpStates[i] = autoPumpState;
+            if (autoPumpState) {
                 Serial.printf("[MAIN] Pump %d started, publishing photo take trigger.\n", i);
                 gateway.publishPhotoTake(gateway.getStationName());
             }
         }
-        digitalWrite(sensors[i].relayPin, currentPumpState ? RELAY_ON : RELAY_OFF);
+        manualTestActive[i] = web_config_poll_manual_test(i, now, &manualTestRemainSec[i]);
+        physicalPumpStates[i] = autoPumpState || manualTestActive[i];
+        digitalWrite(sensors[i].relayPin, physicalPumpStates[i] ? RELAY_ON : RELAY_OFF);
         digitalWrite(sensors[i].ledPin, sensors[i].isDetected ? HIGH : LOW);
     }
 
@@ -372,19 +391,29 @@ void loop() {
     // 5. 更新 Web 监控缓存数据
     web_config_update_bus_v5(pktSnap.busV5, pktSnap.busV5Ok);
     for (int i = 0; i < 3; i++) {
+        int sCh = SENSOR_MAP[i];
         web_config_update_sensor(
             i,
-            pktSnap.tempC[i],
-            pktSnap.coolRatio[i],
-            pktSnap.state[i],
-            pktSnap.heating[i],
-            pktSnap.probeType[i],
-            sensorStatesSnap[i]
+            pktSnap.tempC[sCh],
+            pktSnap.coolRatio[sCh],
+            pktSnap.state[sCh],
+            pktSnap.heating[sCh],
+            pktSnap.probeType[sCh],
+            sensorStatesSnap[sCh]
         );
     }
     for (int i = 0; i < 3; i++) {
         int sensorCh = SENSOR_MAP[i];
-        web_config_update_relay(i, sensors[i].active, sensors[i].currentStage, sensors[i].lastPumpState, sensors[i].onCount, sensorStatesSnap[sensorCh]);
+        web_config_update_relay(
+            i,
+            sensors[i].active,
+            sensors[i].currentStage,
+            physicalPumpStates[i],
+            sensors[i].onCount,
+            sensorStatesSnap[sensorCh],
+            manualTestActive[i],
+            manualTestRemainSec[i]
+        );
     }
 
     // 6. 单一真理源上报全量系统与 3 路状态机 JSON（跳变立即发 + 活跃 10s / 空闲 30s 心跳）

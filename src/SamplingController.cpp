@@ -4,7 +4,7 @@ SamplingController::SamplingController(int chId, int rPin, int lPin, uint32_t de
     : id(chId), relayPin(rPin), ledPin(lPin), expectedDuration(defaultDur), 
       pumpWorkTime(DEFAULT_PUMP_WORK_SEC), safetyFactor(DEFAULT_SAFETY_FACTOR),
       currentStage(1), active(false), isDetected(false), lastPumpState(false),
-      onCount(0), offCount(0), stageStartTime(millis() / 1000), restTime(0),
+      onCount(0), stageStartTime(millis() / 1000), restTime(0),
       stageStartMs(millis()), isDryTracking(false), dryStartMs(0) {
     calculateStages();
 }
@@ -109,7 +109,6 @@ bool SamplingController::update(bool detected) {
     if (needsPump != lastPumpState) {
         lastPumpState = needsPump;
         if (needsPump) onCount++;
-        else offCount++;
     }
 
     return needsPump;

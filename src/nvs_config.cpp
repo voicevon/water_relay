@@ -198,7 +198,7 @@ uint32_t get_pump_work_sec(int idx) {
 }
 
 bool nvs_set_expected_dur(int idx, uint32_t val) {
-    if (idx < 0 || idx >= 3 || val == s_expected_dur[idx]) return false;
+    if (idx < 0 || idx >= 3 || val == 0 || val > 604800UL || val == s_expected_dur[idx]) return false;
     s_expected_dur[idx] = val;
     const char* key = (idx == 0) ? NVS_KEY_DUR_0 : ((idx == 1) ? NVS_KEY_DUR_1 : NVS_KEY_DUR_2);
     s_prefs.putUInt(key, val);
@@ -206,7 +206,7 @@ bool nvs_set_expected_dur(int idx, uint32_t val) {
 }
 
 bool nvs_set_pump_work_sec(int idx, uint32_t val) {
-    if (idx < 0 || idx >= 3 || val == s_pump_work_sec[idx]) return false;
+    if (idx < 0 || idx >= 3 || val == 0 || val > 86400UL || val == s_pump_work_sec[idx]) return false;
     s_pump_work_sec[idx] = val;
     const char* key = (idx == 0) ? NVS_KEY_PUMP_0 : ((idx == 1) ? NVS_KEY_PUMP_1 : NVS_KEY_PUMP_2);
     s_prefs.putUInt(key, val);

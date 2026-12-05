@@ -23,7 +23,6 @@ public:
     bool isDetected;             // 当前传感器是否检测到有水
     bool lastPumpState;          // 上一次水泵开启状态（用于防抖判定及计数）
     uint32_t onCount;            // 开机以来水泵累计开启次数
-    uint32_t offCount;           // 开机以来水泵累计关闭次数
     uint32_t stageStartTime;     // 记录当前阶段开始的时间戳（秒，供 MQTT 上报）
 
     /**

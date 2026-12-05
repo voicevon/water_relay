@@ -27,13 +27,16 @@ void data_cache_update_bus_v5(float bus_v5, bool bus_v5_ok) {
 }
 
 void data_cache_update_relay(int idx, bool active, int stage,
-                             bool pump_on, int on_count, bool detected) {
+                             bool pump_on, int on_count, bool detected,
+                             bool manual_test, uint32_t test_remain_sec) {
     if (idx < 0 || idx >= 3) return;
-    s_relay_cache[idx].active   = active;
-    s_relay_cache[idx].stage    = stage;
-    s_relay_cache[idx].pump_on  = pump_on;
-    s_relay_cache[idx].on_count = on_count;
-    s_relay_cache[idx].detected = detected;
+    s_relay_cache[idx].active          = active;
+    s_relay_cache[idx].stage           = stage;
+    s_relay_cache[idx].pump_on         = pump_on;
+    s_relay_cache[idx].on_count        = on_count;
+    s_relay_cache[idx].detected        = detected;
+    s_relay_cache[idx].manual_test     = manual_test;
+    s_relay_cache[idx].test_remain_sec = test_remain_sec;
 }
 
 const SensorCache& data_cache_get_sensor(int idx) {

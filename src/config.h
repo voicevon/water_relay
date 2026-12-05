@@ -50,6 +50,8 @@
 #define FINISHED_AUTO_RESET_SEC  600    // 结束后自动复位超时时间（秒，默认10分钟，对应 Stage 10）
 #define DEFAULT_PUMP_WORK_SEC    10     // 默认单次泵工作时长（秒）
 #define DEFAULT_SAFETY_FACTOR    0.75f  // 默认采样安全系数
+#define MANUAL_PUMP_TEST_SEC     15     // 手动测试水泵单次运行时长（秒）
+#define MANUAL_PUMP_TEST_MS      (MANUAL_PUMP_TEST_SEC * 1000UL)
 
 // 默认各通道预期总时长（秒）：通道0(1.5h), 通道1(2.0h), 通道2(40m)
 #define DEFAULT_EXPECTED_DUR_CH0 5400
@@ -76,8 +78,6 @@
 
 // 站点名称定义（作为过滤依据）
 #define FACTORY_DEVICE_NAME         "home"
-// 订阅传感器数据的主题（以 water_Android 为准）
-#define MQTT_SENSOR_DATA_SUB "water/sensor/status"
 
 // MQTT 非阻塞重连最小间隔（毫秒）
 #define MQTT_RECONNECT_INTERVAL_MS  5000UL

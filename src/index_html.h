@@ -227,6 +227,11 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
             box-shadow: inset 0 0 12px rgba(6, 182, 212, 0.15);
         }
 
+        .status-item.manual-testing {
+            border-color: var(--accent-orange);
+            box-shadow: inset 0 0 12px rgba(249, 115, 22, 0.15);
+        }
+
         .item-header {
             display: flex;
             justify-content: space-between;
@@ -334,6 +339,11 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
             background-color: var(--accent-green);
         }
 
+        #sbar1 { height: 4px; }
+        #sbar2 { height: 7px; }
+        #sbar3 { height: 10px; }
+        #sbar4 { height: 14px; }
+
         /* 表单 */
         .form-group {
             display: flex;
@@ -381,6 +391,40 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
 
         .btn:hover {
             opacity: 0.9;
+        }
+
+        .btn-pump-test {
+            width: 100%;
+            margin-top: 0.5rem;
+            padding: 0.55rem 0.75rem;
+            font-size: 0.85rem;
+            font-weight: 600;
+            border-radius: 8px;
+            border: 1px solid rgba(56, 189, 248, 0.4);
+            background: rgba(56, 189, 248, 0.14);
+            color: var(--accent-blue);
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        .btn-pump-test:hover:not(:disabled) {
+            background: rgba(56, 189, 248, 0.24);
+        }
+
+        .btn-pump-test.running {
+            background: linear-gradient(135deg, #f97316, #ef4444);
+            color: #fff;
+            border-color: transparent;
+            box-shadow: 0 4px 12px rgba(249, 115, 22, 0.3);
+        }
+
+        .btn-pump-test.running:hover:not(:disabled) {
+            opacity: 0.92;
+        }
+
+        .btn-pump-test:disabled {
+            opacity: 0.6;
+            cursor: wait;
         }
 
         #toast {
@@ -689,10 +733,45 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
             }
         }
 
-        function showToast() {
+        let toastTimer = null;
+        function showToast(msg = '保存成功，已应用并于后台重连！', isError = false) {
             const t = document.getElementById('toast');
+            t.textContent = msg;
+            t.style.background = isError ? 'rgba(239, 68, 68, 0.95)' : 'rgba(16, 185, 129, 0.95)';
             t.classList.add('show');
-            setTimeout(() => t.classList.remove('show'), 3000);
+            if (toastTimer) clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => t.classList.remove('show'), 3000);
+        }
+
+        const pumpTestPending = [false, false, false];
+        const pumpTestRunning = [false, false, false];
+
+        async function togglePumpTest(idx) {
+            if (pumpTestPending[idx]) return;
+            const action = pumpTestRunning[idx] ? 'stop' : 'start';
+            const btn = document.getElementById(`ch-test-btn-${idx}`);
+            pumpTestPending[idx] = true;
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = '操作中...';
+            }
+
+            try {
+                const params = new URLSearchParams({ ch: String(idx), action });
+                const res = await fetch('/api/pump_test', { method: 'POST', body: params });
+                if (res.ok) {
+                    const result = await res.json();
+                    pumpTestRunning[idx] = !!result.manual_test;
+                    showToast(result.manual_test ? `通道 #${idx + 1} 已开启水泵 (15秒)` : `通道 #${idx + 1} 已停止水泵测试`);
+                } else {
+                    showToast(`通道 #${idx + 1} 操作失败`, true);
+                }
+            } catch (err) {
+                showToast(`通道 #${idx + 1} 请求失败`, true);
+            } finally {
+                pumpTestPending[idx] = false;
+                await updateDashboard();
+            }
         }
 
         // 扫描附近 WiFi
@@ -800,34 +879,82 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
                     return;
                 }
 
-                // 2. 更新 3 个 Relay/水泵控制通道（附带热脉冲温度/衰减比/故障态）
+                // 2. 更新 3 个 Relay/水泵控制通道（就地更新 DOM，避免每秒重建丢失按钮点击）
                 const stNames = { 0: '空管', 1: '有液', 2: '等待', 3: '故障' };
                 const relayGrid = document.getElementById('relay-grid');
-                relayGrid.innerHTML = '';
+                if (relayGrid.children.length !== data.relays.length) {
+                    relayGrid.innerHTML = '';
+                    data.relays.forEach((r, idx) => {
+                        const chDiv = document.createElement('div');
+                        chDiv.id = `relay-card-${idx}`;
+                        chDiv.className = 'status-item';
+                        chDiv.innerHTML = `
+                            <div class="item-header">
+                                <span class="item-title" id="ch-title-${idx}">通道 #${r.id}</span>
+                                <div class="badge-list">
+                                    <span class="badge gray" id="ch-badge-active-${idx}">空闲</span>
+                                    <span class="badge gray" id="ch-badge-pump-${idx}">水泵关</span>
+                                    <span class="badge orange" id="ch-badge-test-${idx}" style="display: none;">测试中</span>
+                                </div>
+                            </div>
+                            <div class="item-meta">
+                                <div>当前阶段: <span id="ch-stage-${idx}">Stage ${r.stage}</span></div>
+                                <div>累计开启: <span id="ch-count-${idx}">${r.on_count} 次</span></div>
+                                <div>热脉冲态: <span id="ch-state-${idx}">--</span></div>
+                                <div>温度/衰减: <span id="ch-temp-${idx}">-- / --</span></div>
+                            </div>
+                            <button type="button" class="btn-pump-test" id="ch-test-btn-${idx}">开启水泵 (15秒)</button>
+                        `;
+                        relayGrid.appendChild(chDiv);
+                        document.getElementById(`ch-test-btn-${idx}`).onclick = () => togglePumpTest(idx);
+                    });
+                }
+
                 data.relays.forEach((r, idx) => {
                     const s = (data.sensors && data.sensors[idx]) ? data.sensors[idx] : {};
                     const tStr = (s.temp_c === null || s.temp_c === undefined) ? '--' : `${Number(s.temp_c).toFixed(2)} ℃`;
                     const rStr = (s.cool_ratio === null || s.cool_ratio === undefined) ? '--' : `${(Number(s.cool_ratio) * 100).toFixed(1)}%`;
                     const stStr = stNames[s.state] || '--';
                     const stColor = s.state === 1 ? 'var(--accent-cyan)' : (s.state === 3 ? '#ff5252' : '#94a3b8');
-                    const chDiv = document.createElement('div');
-                    chDiv.className = `status-item ${r.active ? 'active-run' : ''}`;
-                    chDiv.innerHTML = `
-                        <div class="item-header">
-                            <span class="item-title">通道 #${r.id} ${s.heating ? '🔥' : ''}</span>
-                            <div class="badge-list">
-                                <span class="badge ${r.active ? 'green' : 'gray'}">${r.active ? '采样中' : '空闲'}</span>
-                                <span class="badge ${r.pump_on ? 'orange' : 'gray'}">${r.pump_on ? '水泵开' : '水泵关'}</span>
-                            </div>
-                        </div>
-                        <div class="item-meta">
-                            <div>当前阶段: <span>Stage ${r.stage}</span></div>
-                            <div>累计开启: <span>${r.on_count} 次</span></div>
-                            <div>热脉冲态: <span style="color: ${stColor};">${stStr}</span></div>
-                            <div>温度/衰减: <span>${tStr} / ${rStr}</span></div>
-                        </div>
-                    `;
-                    relayGrid.appendChild(chDiv);
+                    const isTesting = !!r.manual_test;
+
+                    const chDiv = document.getElementById(`relay-card-${idx}`);
+                    chDiv.className = `status-item${r.active ? ' active-run' : ''}${isTesting ? ' manual-testing' : ''}`;
+
+                    document.getElementById(`ch-title-${idx}`).textContent = `通道 #${r.id} ${s.heating ? '🔥' : ''}`;
+
+                    const badgeActive = document.getElementById(`ch-badge-active-${idx}`);
+                    badgeActive.className = `badge ${r.active ? 'green' : 'gray'}`;
+                    badgeActive.textContent = r.active ? '采样中' : '空闲';
+
+                    const badgePump = document.getElementById(`ch-badge-pump-${idx}`);
+                    badgePump.className = `badge ${r.pump_on ? 'orange' : 'gray'}`;
+                    badgePump.textContent = r.pump_on ? '水泵开' : '水泵关';
+
+                    const badgeTest = document.getElementById(`ch-badge-test-${idx}`);
+                    badgeTest.style.display = isTesting ? 'inline-block' : 'none';
+
+                    document.getElementById(`ch-stage-${idx}`).textContent = `Stage ${r.stage}`;
+                    document.getElementById(`ch-count-${idx}`).textContent = `${r.on_count} 次`;
+
+                    const stateEl = document.getElementById(`ch-state-${idx}`);
+                    stateEl.style.color = stColor;
+                    stateEl.textContent = stStr;
+
+                    document.getElementById(`ch-temp-${idx}`).textContent = `${tStr} / ${rStr}`;
+
+                    const btn = document.getElementById(`ch-test-btn-${idx}`);
+                    if (!pumpTestPending[idx]) {
+                        pumpTestRunning[idx] = isTesting;
+                        btn.disabled = false;
+                        if (isTesting) {
+                            btn.className = 'btn-pump-test running';
+                            btn.textContent = `停止测试 (剩余 ${r.test_remain_sec}s)`;
+                        } else {
+                            btn.className = 'btn-pump-test';
+                            btn.textContent = '开启水泵 (15秒)';
+                        }
+                    }
                 });
 
                 // 传感器卡片已移除，此处不再进行渲染
